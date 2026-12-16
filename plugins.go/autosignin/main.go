@@ -93,7 +93,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "AutoSignIn",
 		StorageNamespace: "AutoSignIn",
 		Name:             "站点自动签到",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "autosignin",
 	}
 }
@@ -311,7 +311,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "AutoSignIn",
 		Title:    "站点自动签到",
 		Subtitle: "自动从本地 CookieCloud 拉取最新 Cookie 执行多站点签到与登录保活",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -422,7 +422,7 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 
 	cli := &http.Client{Timeout: 25 * time.Second}
 	okCnt, failCnt := 0, 0
-	var summaryLines []string
+	var detailRows [][]string
 
 	for _, t := range targets {
 		ck := customMap[t.Domain]
@@ -461,7 +461,16 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 			failCnt++
 			statusStr = "失败"
 		}
-		summaryLines = append(summaryLines, fmt.Sprintf("[%s] %s（%s）：%s", statusStr, t.Name, mode, detail))
+		statusIcon := "✅ 成功"
+		if !ok {
+			statusIcon = "❌ 失败"
+		}
+		detailRows = append(detailRows, []string{
+			webui.MDLink(t.Name, t.URL, 16),
+			webui.MDCell(mode, 12),
+			statusIcon,
+			webui.MDCell(detail, 36),
+		})
 		p.record(ctx, HistoryItem{
 			Time:   time.Now().Format("2006-01-02 15:04:05"),
 			Site:   t.Name,
@@ -472,16 +481,36 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 		})
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
 	msg := fmt.Sprintf("站点签到完成：成功 %d 个，失败 %d 个", okCnt, failCnt)
-	if cfg.Notify && host != nil && len(summaryLines) > 0 {
+	if cfg.Notify && host != nil && len(detailRows) > 0 {
+		titlePrefix := "✅ 站点自动签到完成"
+		if failCnt > 0 {
+			titlePrefix = "⚠️ 站点自动签到完成（存在异常）"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"✅ 成功", "❌ 失败", "🌐 站点总数"},
+			[][]string{{
+				fmt.Sprintf("**%d 个**", okCnt),
+				fmt.Sprintf("**%d 个**", failCnt),
+				fmt.Sprintf("%d 个", okCnt+failCnt),
+			}},
+		))
+		sb.WriteString("\n")
+		sb.WriteString(webui.MDTable(
+			[]string{"站点", "方式", "状态", "结果详情"},
+			detailRows,
+		))
+		sb.WriteString(fmt.Sprintf("\n⏰ %s", nowStr))
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "站点",
-			Title: msg,
-			Text:  strings.Join(summaryLines, "\n"),
+			Title: titlePrefix,
+			Text:  sb.String(),
 		})
 	}
 	return msg, nil

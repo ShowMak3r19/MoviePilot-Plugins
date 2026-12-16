@@ -108,7 +108,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "TorrentTransfer",
 		StorageNamespace: "TorrentTransfer",
 		Name:             "自动转移做种",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "torrenttransfer",
 	}
 }
@@ -348,7 +348,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "TorrentTransfer",
 		Title:    "自动转移做种",
 		Subtitle: "从源下载器（如 QB）筛选保种任务，经 /BT_backup 自动转移至目标下载器（如 TR）继续做种",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -430,6 +430,7 @@ func (p *Plugin) runTransfer(ctx context.Context) (string, error) {
 	addTags := webui.SplitCSV(cfg.AddTorrentTags)
 
 	transferred, dupRemoved, failed := 0, 0, 0
+	var detailRows [][]string
 	for _, t := range srcList {
 		if t.Progress < 0.999 {
 			continue
@@ -454,6 +455,7 @@ func (p *Plugin) runTransfer(ctx context.Context) (string, error) {
 				if derr := fromDL.DeleteTorrents(ctx, []string{t.Hash}, false); derr == nil {
 					dupRemoved++
 					p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Name: t.Name, Hash: t.Hash, Status: "已去重删除源", Detail: "目标下载器已存在"})
+					detailRows = append(detailRows, []string{webui.MDCell(t.Name, 30), "♻️ 去重删源", "目标下载器已存在"})
 				}
 			}
 			continue
@@ -465,6 +467,7 @@ func (p *Plugin) runTransfer(ctx context.Context) (string, error) {
 		if rerr != nil {
 			failed++
 			p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Name: t.Name, Hash: t.Hash, Status: "失败", Detail: "未找到种子文件: " + tPath})
+			detailRows = append(detailRows, []string{webui.MDCell(t.Name, 30), "❌ 失败", "未找到 .torrent 文件"})
 			continue
 		}
 
@@ -483,6 +486,7 @@ func (p *Plugin) runTransfer(ctx context.Context) (string, error) {
 		}); aerr != nil {
 			failed++
 			p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Name: t.Name, Hash: t.Hash, Status: "转移失败", Detail: aerr.Error()})
+			detailRows = append(detailRows, []string{webui.MDCell(t.Name, 30), "❌ 转移失败", webui.MDCell(aerr.Error(), 24)})
 			continue
 		}
 
@@ -497,18 +501,45 @@ func (p *Plugin) runTransfer(ctx context.Context) (string, error) {
 			}
 		}
 		p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Name: t.Name, Hash: t.Hash, Status: "转移成功", Detail: detail})
+		detailRows = append(detailRows, []string{webui.MDCell(t.Name, 30), "✅ 转移成功", webui.MDCell(detail, 24)})
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
 	msg := fmt.Sprintf("转移做种完成：成功 %d 个，去重删源 %d 个，失败 %d 个", transferred, dupRemoved, failed)
 	if cfg.Notify && host != nil && (transferred > 0 || dupRemoved > 0 || failed > 0) {
+		title := "🚚 自动转移做种完成"
+		if failed > 0 {
+			title = "⚠️ 自动转移做种完成（存在失败）"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"✅ 成功转移", "♻️ 去重删源", "❌ 失败"},
+			[][]string{{
+				fmt.Sprintf("**%d 个**", transferred),
+				fmt.Sprintf("%d 个", dupRemoved),
+				fmt.Sprintf("%d 个", failed),
+			}},
+		))
+		if len(detailRows) > 0 {
+			sb.WriteString("\n")
+			show := detailRows
+			if len(show) > 15 {
+				show = show[:15]
+			}
+			sb.WriteString(webui.MDTable([]string{"种子名称", "动作", "详情"}, show))
+			if len(detailRows) > 15 {
+				sb.WriteString(fmt.Sprintf("\n另有 **%d** 条记录未展开，详见插件「运行记录」。", len(detailRows)-15))
+			}
+		}
+		sb.WriteString(fmt.Sprintf("\n⏰ %s · 方向 `%s → %s`", nowStr, cfg.FromType, cfg.ToType))
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "下载器",
-			Title: "自动转移做种完成",
-			Text:  msg,
+			Title: title,
+			Text:  sb.String(),
 		})
 	}
 	return msg, nil

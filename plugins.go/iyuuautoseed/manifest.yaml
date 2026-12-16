@@ -3,7 +3,7 @@ runtime: binary
 id: IYUUAutoSeed
 storage_namespace: IYUUAutoSeed
 name: IYUU自动辅种
-version: 1.0.2
+version: 1.0.3
 min_core_version: "1.0.0"
 description: 对接新版 IYUU 官方 API (2025.iyuu.cn)，扫描下载器做种 info_hash 批量查询可辅站点并自动下载辅种（支持跳过校验、复用路径、标签及自动全量回退，移植自 jxxghp/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of jxxghp, CKun)

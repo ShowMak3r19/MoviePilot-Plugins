@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	pluginVersion     = "1.1.0"
+	pluginVersion     = "1.1.1"
 	kvHistoryKey      = "history"
 	kvPendingTasksKey = "pending_tasks"
 	maxHistory        = 200
@@ -745,7 +745,7 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 		return "剧集待定与下载待定开关均未开启，已跳过", nil
 	}
 
-	subs, err := host.ListSubscribes(ctx, "")
+	subs, err := p.listAllSubscribes(ctx, host, cfg)
 	if err != nil {
 		return "", fmt.Errorf("获取订阅列表失败: %w", err)
 	}
@@ -777,7 +777,7 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	legacyFixedCount := 0
 	skippedCached := 0
 	errCount := 0
-	var changeMsgs []string
+	var changeRows [][]string
 
 	for _, s := range subs {
 		if onlySubID > 0 && s.ID != onlySubID {
@@ -941,7 +941,13 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 					Action: action,
 					Reason: detailMsg,
 				})
-				changeMsgs = append(changeMsgs, fmt.Sprintf("🛡️ %s：%s", formatSubLabel(detail.Name, season), detailMsg))
+				titleLink := webui.MDLink(formatSubLabel(detail.Name, season), tmdbTVURL(tmdbID), 22)
+				changeRows = append(changeRows, []string{
+					titleLink,
+					fmt.Sprintf("🛡️ %s", action),
+					fmt.Sprintf("%d → **%d**", detail.TotalEpisode, targetTotal),
+					webui.MDCell(reasonText, 32),
+				})
 			}
 		} else {
 			// Not pending anymore
@@ -978,7 +984,17 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 						Action: "解除待定恢复",
 						Reason: detailMsg,
 					})
-					changeMsgs = append(changeMsgs, fmt.Sprintf("✅ %s：%s", formatSubLabel(detail.Name, season), detailMsg))
+					titleLink := webui.MDLink(formatSubLabel(detail.Name, season), tmdbTVURL(tmdbID), 22)
+					epChange := fmt.Sprintf("%d → **%d**", detail.TotalEpisode, restoreTotal)
+					if restoreTotal <= 0 {
+						epChange = fmt.Sprintf("%d（保持）", detail.TotalEpisode)
+					}
+					changeRows = append(changeRows, []string{
+						titleLink,
+						"✅ 解除待定",
+						epChange,
+						webui.MDCell(relReason, 32),
+					})
 				}
 			}
 
@@ -1030,15 +1046,35 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	p.lastSummary = summary
 	p.mu.Unlock()
 
-	if cfg.Notify && len(changeMsgs) > 0 {
-		body := strings.Join(changeMsgs, "\n")
-		if len(changeMsgs) > 20 {
-			body = strings.Join(changeMsgs[:20], "\n") + fmt.Sprintf("\n...另有 %d 条变更，详见插件面板", len(changeMsgs)-20)
+	if cfg.Notify && len(changeRows) > 0 {
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"🛡️ 新增待定", "🔄 旧P修复", "✅ 解除待定", "📌 当前待定"},
+			[][]string{{
+				fmt.Sprintf("**%d 部**", enteredCount),
+				fmt.Sprintf("**%d 部**", legacyFixedCount),
+				fmt.Sprintf("**%d 部**", releasedCount),
+				fmt.Sprintf("**%d 部**", activePendingCount),
+			}},
+		))
+		sb.WriteString("\n")
+		displayRows := changeRows
+		if len(displayRows) > 20 {
+			displayRows = displayRows[:20]
 		}
+		sb.WriteString(webui.MDTable(
+			[]string{"剧集", "状态变更", "总集数", "原因"},
+			displayRows,
+		))
+		if len(changeRows) > 20 {
+			sb.WriteString(fmt.Sprintf("\n另有 **%d** 条变更未展开，请前往插件「待定清单 / 运行记录」查看。", len(changeRows)-20))
+		}
+		sb.WriteString(fmt.Sprintf("\n⏰ %s · 规则 `≤%d集 / %d天 → %d集`",
+			now.Format("2006-01-02 15:04:05"), cfg.AutoTVPendingEpisodes, cfg.AutoTVPendingDays, cfg.AutoUpdateTVPendingEpisodes))
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "订阅",
-			Title: fmt.Sprintf("订阅助手：待定状态变更（共 %d 项）", len(changeMsgs)),
-			Text:  body,
+			Title: fmt.Sprintf("🛡️ 订阅助手：待定状态变更（共 %d 项）", len(changeRows)),
+			Text:  sb.String(),
 		})
 	}
 
@@ -1057,7 +1093,7 @@ func (p *Plugin) resetAllPending(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("宿主客户端未就绪")
 	}
 
-	subs, err := host.ListSubscribes(ctx, "")
+	subs, err := p.listAllSubscribes(ctx, host, cfg)
 	if err != nil {
 		return "", fmt.Errorf("获取订阅列表失败: %w", err)
 	}
@@ -1374,6 +1410,68 @@ func (p *Plugin) fetchLocalTMDBSeasonEpisodes(ctx context.Context, cfg Config, t
 	return eps, nil
 }
 
+func (p *Plugin) listAllSubscribes(ctx context.Context, host *pluginsdk.HostClient, cfg Config) ([]pluginsdk.SubscribeItem, error) {
+	// Prefer local MP-Go REST API GET /api/v1/subscribe because host.ListSubscribes only returns active N/R/H states
+	// and omits legacy P (pending) subscriptions.
+	if token := resolveMPAPIToken(cfg); token != "" {
+		u := fmt.Sprintf("%s/api/v1/subscribe", strings.TrimRight(nonEmptyOr(cfg.MPAPIURL, defaultMPAPIURL), "/"))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err == nil {
+			req.Header.Set("X-API-KEY", token)
+			resp, rerr := p.httpCli.Do(req)
+			if rerr == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					type apiSubLite struct {
+						ID           int64  `json:"id"`
+						Name         string `json:"name"`
+						Type         string `json:"type"`
+						TMDBID       int    `json:"tmdbid"`
+						Season       *int   `json:"season"`
+						State        string `json:"state"`
+						TotalEpisode *int   `json:"total_episode"`
+						LackEpisode  *int   `json:"lack_episode"`
+						BestVersion  bool   `json:"best_version"`
+						UserNote     string `json:"user_note"`
+					}
+					var rawItems []apiSubLite
+					if json.Unmarshal(raw, &rawItems) != nil {
+						var wrapped struct {
+							Data []apiSubLite `json:"data"`
+						}
+						if json.Unmarshal(raw, &wrapped) == nil {
+							rawItems = wrapped.Data
+						}
+					}
+					if rawItems != nil {
+						out := make([]pluginsdk.SubscribeItem, 0, len(rawItems))
+						for _, it := range rawItems {
+							out = append(out, pluginsdk.SubscribeItem{
+								ID:           it.ID,
+								Name:         it.Name,
+								Type:         it.Type,
+								TMDBID:       it.TMDBID,
+								Season:       it.Season,
+								State:        it.State,
+								TotalEpisode: it.TotalEpisode,
+								LackEpisode:  it.LackEpisode,
+								BestVersion:  it.BestVersion,
+								UserNote:     it.UserNote,
+							})
+						}
+						return out, nil
+					}
+				}
+			}
+		}
+	}
+	if host != nil {
+		return host.ListSubscribes(ctx, "")
+	}
+	return nil, fmt.Errorf("无法获取订阅列表")
+}
+
 func (p *Plugin) fetchSubscribeDetail(ctx context.Context, cfg Config, subID int64) (*mpSubscribeDetail, error) {
 	token := resolveMPAPIToken(cfg)
 	if token == "" {
@@ -1665,6 +1763,13 @@ func buildPendingReason(eval tvPendingEval, dlPending bool) string {
 func isTVType(t string) bool {
 	s := strings.TrimSpace(t)
 	return s == "电视剧" || strings.EqualFold(s, "tv")
+}
+
+func tmdbTVURL(tmdbID int) string {
+	if tmdbID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://www.themoviedb.org/tv/%d", tmdbID)
 }
 
 func formatSubLabel(name string, season int) string {

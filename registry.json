@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T10:37:31Z",
+  "updated_at": "2026-12-16T10:46:07Z",
   "plugins": [
     {
       "id": "AutoSignIn",
       "name": "站点自动签到",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时自动执行 PT 站点签到与模拟登录保活，支持直接从本地 CookieCloud 自动解密同步最新站点 Cookie，原生适配 NexusPHP、M-Team、猫站、彩虹岛、天空、观众、憨憨、青蛙等站点（移植自 thsrite/MoviePilot-Plugins）。",
@@ -25,21 +25,21 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/AutoSignIn-1.0.2-linux-amd64.tar.gz",
-          "sha256": "fe876b1a80778aa838abac1cd04caaf527eda98044ad97b876966f44d57a30b3",
-          "size": 3464283
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/AutoSignIn-1.0.3-linux-amd64.tar.gz",
+          "sha256": "a6f608a833437edbb6e4af2c679f931a959483ec34d1380bc4a71f2bf0757557",
+          "size": 3470510
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/AutoSignIn-1.0.2-linux-arm64.tar.gz",
-          "sha256": "6fca5fbdb643b58178bc95466f9d79d7f2809470eed49c2ad5b6f53613f9c2cd",
-          "size": 3121062
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/AutoSignIn-1.0.3-linux-arm64.tar.gz",
+          "sha256": "1c22864f09704a0eb591b7fb76ffac2651f17dff9989d8f870e4749640f44259",
+          "size": 3124659
         }
       }
     },
     {
       "id": "DoubanSync",
       "name": "豆瓣想看",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时同步豆瓣用户想看 RSS 数据，经 TMDB 匹配与媒体库查重后自动添加订阅（移植自 jxxghp/MoviePilot-Plugins）。",
@@ -61,14 +61,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/DoubanSync-1.0.3-linux-amd64.tar.gz",
-          "sha256": "1bf26014b47611c14e37c958a1656b93fb6049d3afe49c4e14727080608f7683",
-          "size": 3500492
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/DoubanSync-1.0.4-linux-amd64.tar.gz",
+          "sha256": "2f3b92b49f85b1d7f7e141595f695073b26201d7583ea437344622924b1229f2",
+          "size": 3500113
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/DoubanSync-1.0.3-linux-arm64.tar.gz",
-          "sha256": "7b71af13a8efb6437040bd02c0c1eff98ee9c30690930786fa9b474845a8e81d",
-          "size": 3155482
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/DoubanSync-1.0.4-linux-arm64.tar.gz",
+          "sha256": "e05f7b847c90d0af7165518f80a325bf623ded7dbb762293ada8c84b544e5ef5",
+          "size": 3156698
         }
       }
     },
@@ -113,7 +113,7 @@
     {
       "id": "GroupChatZone",
       "name": "群聊区",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时执行 PT 站点群聊区喊话（如青蛙求上传）、解析反馈并自动领取青蛙每日 1000 蝌蚪福利，通过本地 CookieCloud 自动获取 Cookie（移植自 KoWming/MoviePilot-Plugins）。",
@@ -131,14 +131,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/GroupChatZone-1.0.2-linux-amd64.tar.gz",
-          "sha256": "0d78e3dd598498549f99632d2c056f0a1ad01c18cd005d5c9899db006a9e0023",
-          "size": 3456389
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/GroupChatZone-1.0.3-linux-amd64.tar.gz",
+          "sha256": "5ecf7c236e144c5ba95f6c0801f9425f2efc4b77bb7165cc158c2998d8b3e710",
+          "size": 3461777
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/GroupChatZone-1.0.2-linux-arm64.tar.gz",
-          "sha256": "cc11ecee487c4a67e85d418a8230fc2711536de736c60aad55cb7292c7d1a20b",
-          "size": 3115322
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/GroupChatZone-1.0.3-linux-arm64.tar.gz",
+          "sha256": "3e40b41b9a2ac5ee2c1656878eb504e1a8be7264bd1dc2504df218a964b16565",
+          "size": 3120026
         }
       }
     },
@@ -177,7 +177,7 @@
     {
       "id": "IYUUAutoSeed",
       "name": "IYUU自动辅种",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "对接新版 IYUU 官方 API (2025.iyuu.cn)，扫描下载器做种 info_hash 批量查询可辅站点并自动下载辅种（支持跳过校验、复用路径、标签及自动全量回退，移植自 jxxghp/MoviePilot-Plugins）。",
@@ -195,14 +195,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/IYUUAutoSeed-1.0.2-linux-amd64.tar.gz",
-          "sha256": "629a623602ab302b6d363d4719682da50df212c1cbf3fb310c653b584e3f87c8",
-          "size": 3501132
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-amd64.tar.gz",
+          "sha256": "62dbe0f289e7eaf60d9f86884f91c5e2cd0f484d01c1d71838e70ffbc77c3d28",
+          "size": 3505413
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/IYUUAutoSeed-1.0.2-linux-arm64.tar.gz",
-          "sha256": "0869cccc25656f6c485c5787528ab0f9524f7a36773d093bdc00cd00253fd8cb",
-          "size": 3156603
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-arm64.tar.gz",
+          "sha256": "68a455a4dfc25f736abddaed6cb4b615fc5d741c5ab1ffa088cf8d85815318d3",
+          "size": 3160466
         }
       }
     },
@@ -278,7 +278,7 @@
     {
       "id": "RemoveLink",
       "name": "清理媒体文件",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "监控本地硬链接与媒体库目录 inode 索引，当任一侧视频文件被删除时延迟联动清理同 inode 硬链、关联刮削文件（NFO/海报/字幕）及下载器种子（移植自 DzAvril/MoviePilot-Plugins）。",
@@ -298,21 +298,21 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/RemoveLink-1.0.2-linux-amd64.tar.gz",
-          "sha256": "3e070ae70f52306a815c98d36e654584c9383de2c1d456f68ea98c6eb7b79107",
-          "size": 3453673
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/RemoveLink-1.0.3-linux-amd64.tar.gz",
+          "sha256": "85291317c8634607abbecd91bd409dcfc3f41e5859b372a3c07aa060374deea8",
+          "size": 3454824
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/RemoveLink-1.0.2-linux-arm64.tar.gz",
-          "sha256": "ab473804ce2536e3082685910b6fd140fc49b82d804a57186c804cff31c722fe",
-          "size": 3110279
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/RemoveLink-1.0.3-linux-arm64.tar.gz",
+          "sha256": "33292738e79891a2cb46a03d8c71175c96da3cfb1600ee39f7c6456747e60e03",
+          "size": 3113481
         }
       }
     },
     {
       "id": "SaDiscoverSub",
       "name": "神医媒体订阅请求",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "接收 Emby 神医探索频道 library.subscribe Webhook，支持豆瓣转 TMDB 识别、季号解析、媒体库查重与自动建订（移植自 sjtuross/MoviePilot-Plugins）。",
@@ -335,21 +335,21 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SaDiscoverSub-1.0.2-linux-amd64.tar.gz",
-          "sha256": "badf2476156e46fbc94b5aeb362bd0c59d335e331493051a96250475d5187992",
-          "size": 3472053
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SaDiscoverSub-1.0.3-linux-amd64.tar.gz",
+          "sha256": "174ee8c9eeec88de10677deafefef7736641b3886711268ebaf13655e78bc9e7",
+          "size": 3474821
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SaDiscoverSub-1.0.2-linux-arm64.tar.gz",
-          "sha256": "f77f85933f8f5e0f9a0b8030e5e8b45082f00a9c81c587a2c66888abf0e321b2",
-          "size": 3127361
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SaDiscoverSub-1.0.3-linux-arm64.tar.gz",
+          "sha256": "336f8d6eb4ca09a09b43333eaccf180d5889703fc846c659f9293dcff794bed9",
+          "size": 3129973
         }
       }
     },
     {
       "id": "SiteRefresh",
       "name": "站点自动更新",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie \u0026 UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
@@ -367,21 +367,21 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SiteRefresh-1.0.2-linux-amd64.tar.gz",
-          "sha256": "7dc31ca50b7a0c7a58f8617849df3de429718ba27f84be926f618e8a40e7d26d",
-          "size": 3479052
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SiteRefresh-1.0.3-linux-amd64.tar.gz",
+          "sha256": "bf6e683bf6f968aa723228f1307d3ef0196a1b2acb8b62bca8f3e07d04620508",
+          "size": 3483030
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SiteRefresh-1.0.2-linux-arm64.tar.gz",
-          "sha256": "dd89c4c2c7b68de73196bf76640997b5b55e064dad06c9cedd875425b1b8d5f8",
-          "size": 3134909
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SiteRefresh-1.0.3-linux-arm64.tar.gz",
+          "sha256": "e271ee59c2dd7eff0cc4f36638d397888bc6236e62539473496c9fea69e59dc3",
+          "size": 3137834
         }
       }
     },
     {
       "id": "SubscribeAssistantMod",
       "name": "订阅助手魔改版",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "订阅待定与全生命周期保护：自动识别未完结/低集数/新开播剧集并锁高总集数防提前完结，保持运行态正常追更，完结后自动恢复真实集数（适配 MoviePilot-Neo-Go，移植自 InfinityPacer \u0026 Seed680）。",
@@ -404,21 +404,21 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SubscribeAssistantMod-1.1.0-linux-amd64.tar.gz",
-          "sha256": "7c02bf287b7d0b9a0c9a9f12f824373f8a4caf19051ca842848e49c6de0136c4",
-          "size": 3485620
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SubscribeAssistantMod-1.1.1-linux-amd64.tar.gz",
+          "sha256": "8682bfd2bb0369a3d63f25aec014e49c91389000feae4f9fd97f96ccd6e875aa",
+          "size": 3495448
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/SubscribeAssistantMod-1.1.0-linux-arm64.tar.gz",
-          "sha256": "ed3a4c540ee5311bd84c0fa3a9ce2e9d2e3505af683a96b8f0205b9e35718220",
-          "size": 3148777
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SubscribeAssistantMod-1.1.1-linux-arm64.tar.gz",
+          "sha256": "53e3c34496a610a5b2c1df13cbc2adf98dca86988ac2b078230921cc8aa9c4bf",
+          "size": 3151127
         }
       }
     },
     {
       "id": "TorrentTransfer",
       "name": "自动转移做种",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时按标签筛选 qBittorrent 种子，从 /BT_backup 读取原 .torrent 文件自动转移至 Transmission 继续做种，支持添加新标签、路径替换、删除源种子与历史记录（移植自 jxxghp/MoviePilot-Plugins）。",
@@ -436,14 +436,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/TorrentTransfer-1.0.2-linux-amd64.tar.gz",
-          "sha256": "13fba0b88ad87623201827f38923b9bae88f9b4d13a826c326ae52a070525694",
-          "size": 3488340
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/TorrentTransfer-1.0.3-linux-amd64.tar.gz",
+          "sha256": "74edf94ce577f187a12fd3269ecfd466e6fae7420504e1b91c63ea442f801db7",
+          "size": 3494929
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/TorrentTransfer-1.0.2-linux-arm64.tar.gz",
-          "sha256": "5de2d27cae4699cbb9179886074b293068cca867c8027906a7d1fa3df6e5813a",
-          "size": 3142287
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/TorrentTransfer-1.0.3-linux-arm64.tar.gz",
+          "sha256": "e4abf47cf0d9c27db5640044df2a647a04b89dc5a549e89ca2b0f2a6906295c6",
+          "size": 3146130
         }
       }
     }

@@ -101,7 +101,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "RemoveLink",
 		StorageNamespace: "RemoveLink",
 		Name:             "清理媒体文件",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "removelink",
 	}
 }
@@ -310,7 +310,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "RemoveLink",
 		Title:    "清理媒体文件",
 		Subtitle: "跟踪监控目录硬链接 inode 映射，删除任一侧媒体文件时自动联动清理同 inode 硬链、刮削文件与下载种子",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -476,6 +476,7 @@ func (p *Plugin) scanDiff(ctx context.Context) (string, error) {
 	}
 
 	cleanedEvents := 0
+	var detailRows [][]string
 	for _, ev := range gone {
 		if _, reappeared := curFiles[ev.path]; reappeared {
 			continue
@@ -547,18 +548,50 @@ func (p *Plugin) scanDiff(ctx context.Context) (string, error) {
 				Torrent: torrentMsg,
 				Status:  st,
 			})
+			detailRows = append(detailRows, []string{
+				webui.MDCell(filepath.Base(ev.path), 28),
+				fmt.Sprintf("%d", linkedRemoved),
+				fmt.Sprintf("%d", scrapRemoved),
+				webui.MDCell(torrentMsg, 16),
+			})
 		}
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
 	p.knownFiles = curFiles
 	p.inodeToPaths = curInodes
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
 	msg := fmt.Sprintf("目录巡检完成：跟踪 %d 文件，检测删除 %d 条，联动清理 %d 条", len(curFiles), len(gone), cleanedEvents)
 	if cfg.Notify && host != nil && cleanedEvents > 0 {
-		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{MType: "整理入库", Title: "媒体文件联动清理完成", Text: msg})
+		title := "🧹 媒体文件联动清理完成"
+		if cfg.DryRun {
+			title = "🧪 媒体文件联动清理预览（Dry-Run）"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"🗑️ 检测删除", "🧹 联动清理", "📁 跟踪文件"},
+			[][]string{{
+				fmt.Sprintf("%d 条", len(gone)),
+				fmt.Sprintf("**%d 条**", cleanedEvents),
+				fmt.Sprintf("%d 个", len(curFiles)),
+			}},
+		))
+		if len(detailRows) > 0 {
+			sb.WriteString("\n")
+			show := detailRows
+			if len(show) > 15 {
+				show = show[:15]
+			}
+			sb.WriteString(webui.MDTable([]string{"触发删除文件", "清理硬链", "清理刮削", "关联种子"}, show))
+			if len(detailRows) > 15 {
+				sb.WriteString(fmt.Sprintf("\n另有 **%d** 条记录未展开，详见插件「运行记录」。", len(detailRows)-15))
+			}
+		}
+		sb.WriteString(fmt.Sprintf("\n⏰ %s", nowStr))
+		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{MType: "整理入库", Title: title, Text: sb.String()})
 	}
 	return msg, nil
 }

@@ -86,7 +86,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "DoubanSync",
 		StorageNamespace: "DoubanSync",
 		Name:             "豆瓣想看",
-		Version:          "1.0.3",
+		Version:          "1.0.4",
 		Binary:           "doubansync",
 	}
 }
@@ -295,7 +295,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "DoubanSync",
 		Title:    "豆瓣想看",
 		Subtitle: "同步豆瓣用户想看 RSS 数据，经 TMDB 识别与媒体库查重后自动添加订阅",
-		Version:  "1.0.3",
+		Version:  "1.0.4",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -483,11 +483,49 @@ func (p *Plugin) syncAll(ctx context.Context) (string, error) {
 				Type: mediaType, TMDBID: tmdbID, Status: "已添加订阅", Detail: fmt.Sprintf("ID=%d", addResp.SubscribeID),
 			})
 			if cfg.Notify {
+				doubanURL := ""
+				if doubanID != "" {
+					doubanURL = "https://movie.douban.com/subject/" + doubanID + "/"
+				}
+				tmdbURL := ""
+				if tmdbID > 0 {
+					kind := "movie"
+					if mediaType == "电视剧" {
+						kind = "tv"
+					}
+					tmdbURL = fmt.Sprintf("https://www.themoviedb.org/%s/%d", kind, tmdbID)
+				}
+				link := doubanURL
+				if tmdbURL != "" {
+					link = tmdbURL
+				}
+				kvLines := []string{
+					fmt.Sprintf("🎬 媒体类型：%s", nonEmptyOr(mediaType, "未知")),
+					fmt.Sprintf("📅 上映年份：%s", nonEmptyOr(year, "未知")),
+				}
+				if seasonPtr != nil && *seasonPtr > 0 {
+					kvLines = append(kvLines, fmt.Sprintf("📺 订阅季数：第 %d 季", *seasonPtr))
+				}
+				if doubanID != "" {
+					kvLines = append(kvLines, fmt.Sprintf("🫛 豆瓣条目：[%s](%s)", doubanID, doubanURL))
+				}
+				if tmdbID > 0 {
+					kvLines = append(kvLines, fmt.Sprintf("🎞️ TMDB ID：[%d](%s)", tmdbID, tmdbURL))
+				}
+				if addResp.SubscribeID > 0 {
+					kvLines = append(kvLines, fmt.Sprintf("🆔 订阅编号：#%d", addResp.SubscribeID))
+				}
+				kvLines = append(kvLines, fmt.Sprintf("⏰ 同步时间：%s", time.Now().Format("2006-01-02 15:04:05")))
+				dispTitle := title
+				if year != "" {
+					dispTitle = fmt.Sprintf("%s (%s)", title, year)
+				}
 				_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 					MType: "订阅",
-					Title: fmt.Sprintf("豆瓣想看自动订阅：%s", title),
-					Text:  fmt.Sprintf("年份：%s\n类型：%s\n豆瓣 ID：%s", year, mediaType, doubanID),
+					Title: fmt.Sprintf("📌 豆瓣想看自动订阅：%s", dispTitle),
+					Text:  strings.Join(kvLines, "\n"),
 					Image: poster,
+					Link:  link,
 				})
 			}
 		}

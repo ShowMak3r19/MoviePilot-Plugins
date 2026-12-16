@@ -111,7 +111,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "IYUUAutoSeed",
 		StorageNamespace: "IYUUAutoSeed",
 		Name:             "IYUU自动辅种",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "iyuuautoseed",
 	}
 }
@@ -348,7 +348,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "IYUUAutoSeed",
 		Title:    "IYUU自动辅种",
 		Subtitle: "对接新版 2025.iyuu.cn API，批量匹配下载器做种 info_hash 并执行跨站自动辅种",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -534,6 +534,8 @@ func (p *Plugin) runReseed(ctx context.Context) (string, error) {
 	// Query in batches of 100
 	addedCnt := 0
 	matchedCnt := 0
+	failedCnt := 0
+	var detailRows [][]string
 	baseTags := webui.SplitCSV(cfg.LabelsAfterSeed)
 	for i := 0; i < len(queryHashes); i += 100 {
 		end := min(len(queryHashes), i+100)
@@ -619,27 +621,65 @@ func (p *Plugin) runReseed(ctx context.Context) (string, error) {
 					Paused:       !cfg.AutoStart,
 					SkipChecking: cfg.SkipVerify,
 				}); aerr != nil {
+					failedCnt++
 					p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: site.Nickname, Torrent: srcT.Name, InfoHash: nh, Status: "添加失败: " + aerr.Error()})
+					detailRows = append(detailRows, []string{
+						webui.MDCell(site.Nickname, 12),
+						webui.MDCell(srcT.Name, 32),
+						"❌ 失败",
+					})
 					continue
 				}
 				addedCnt++
 				existingHashes[nh] = srcT
 				p.markDone(ctx, nh)
 				p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: site.Nickname, Torrent: srcT.Name, InfoHash: nh, Status: "辅种成功"})
+				detailRows = append(detailRows, []string{
+					webui.MDCell(site.Nickname, 12),
+					webui.MDCell(srcT.Name, 32),
+					"✅ 辅种成功",
+				})
 			}
 		}
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
 	msg := fmt.Sprintf("IYUU 辅种完成：扫描 %d 种子，命中候选 %d 条，成功辅种 %d 条", len(queryHashes), matchedCnt, addedCnt)
-	if cfg.Notify && host != nil && addedCnt > 0 {
+	if cfg.Notify && host != nil && (addedCnt > 0 || failedCnt > 0) {
+		dlLabel := "qBittorrent"
+		if strings.EqualFold(cfg.DownloaderType, "transmission") {
+			dlLabel = "Transmission"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"🌱 成功辅种", "🔍 命中候选", "📦 扫描做种", "❌ 失败"},
+			[][]string{{
+				fmt.Sprintf("**%d 条**", addedCnt),
+				fmt.Sprintf("%d 条", matchedCnt),
+				fmt.Sprintf("%d 个", len(queryHashes)),
+				fmt.Sprintf("%d 条", failedCnt),
+			}},
+		))
+		if len(detailRows) > 0 {
+			sb.WriteString("\n")
+			show := detailRows
+			if len(show) > 15 {
+				show = show[:15]
+			}
+			sb.WriteString(webui.MDTable([]string{"辅种站点", "种子名称", "状态"}, show))
+			if len(detailRows) > 15 {
+				sb.WriteString(fmt.Sprintf("\n另有 **%d** 条记录未展开，详见插件「运行记录」。", len(detailRows)-15))
+			}
+		}
+		sb.WriteString(fmt.Sprintf("\n⏰ %s · 下载器 `%s`", nowStr, dlLabel))
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "站点",
-			Title: "IYUU 自动辅种完成",
-			Text:  msg,
+			Title: "🌱 IYUU 自动辅种完成",
+			Text:  sb.String(),
 		})
 	}
 	return msg, nil

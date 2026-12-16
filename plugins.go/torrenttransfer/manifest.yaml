@@ -3,7 +3,7 @@ runtime: binary
 id: TorrentTransfer
 storage_namespace: TorrentTransfer
 name: 自动转移做种
-version: 1.0.2
+version: 1.0.3
 min_core_version: "1.0.0"
 description: 定时按标签筛选 qBittorrent 种子，从 /BT_backup 读取原 .torrent 文件自动转移至 Transmission 继续做种，支持添加新标签、路径替换、删除源种子与历史记录（移植自 jxxghp/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of jxxghp)

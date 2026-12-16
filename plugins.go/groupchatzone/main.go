@@ -91,7 +91,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "GroupChatZone",
 		StorageNamespace: "GroupChatZone",
 		Name:             "群聊区",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "groupchatzone",
 	}
 }
@@ -306,7 +306,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "GroupChatZone",
 		Title:    "群聊区",
 		Subtitle: "定时站点群聊喊话（如青蛙求上传）并自动领取青蛙每日福利（1000蝌蚪）",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -381,7 +381,8 @@ func (p *Plugin) runShout(ctx context.Context) (string, error) {
 
 	cli := &http.Client{Timeout: 20 * time.Second}
 	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	var summary []string
+	var detailRows [][]string
+	okCnt, failCnt := 0, 0
 
 	for _, line := range webui.SplitLines(cfg.SitesMessages) {
 		sitePart, msgPart, ok := strings.Cut(line, "|")
@@ -397,7 +398,13 @@ func (p *Plugin) runShout(ctx context.Context) (string, error) {
 		if ck == "" {
 			rec := HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: siteName, Message: msg, Status: "失败", Feedback: "未获取到 Cookie"}
 			p.record(ctx, rec)
-			summary = append(summary, fmt.Sprintf("[失败] %s: 未获取到 Cookie", siteName))
+			failCnt++
+			detailRows = append(detailRows, []string{
+				webui.MDLink(siteName, siteURL, 14),
+				webui.MDCell(msg, 18),
+				"❌ 失败",
+				"未获取到 Cookie",
+			})
 			continue
 		}
 
@@ -415,7 +422,13 @@ func (p *Plugin) runShout(ctx context.Context) (string, error) {
 		resp, err := cli.Do(req)
 		if err != nil {
 			p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: siteName, Message: msg, Status: "失败", Feedback: err.Error()})
-			summary = append(summary, fmt.Sprintf("[失败] %s: %v", siteName, err))
+			failCnt++
+			detailRows = append(detailRows, []string{
+				webui.MDLink(siteName, siteURL, 14),
+				webui.MDCell(msg, 18),
+				"❌ 失败",
+				webui.MDCell(err.Error(), 34),
+			})
 			continue
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
@@ -437,7 +450,19 @@ func (p *Plugin) runShout(ctx context.Context) (string, error) {
 			fb = fmt.Sprintf("HTTP %d（Cookie 可能失效）", resp.StatusCode)
 		}
 		p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: siteName, Message: msg, Status: status, Feedback: fb})
-		summary = append(summary, fmt.Sprintf("[%s] %s 喊话「%s」-> %s", status, siteName, msg, fb))
+		stBadge := "✅ 成功"
+		if status == "失败" {
+			failCnt++
+			stBadge = "❌ 失败"
+		} else {
+			okCnt++
+		}
+		detailRows = append(detailRows, []string{
+			webui.MDLink(siteName, siteURL, 14),
+			webui.MDCell(msg, 18),
+			stBadge,
+			webui.MDCell(fb, 34),
+		})
 		time.Sleep(time.Duration(cfg.IntervalSec) * time.Second)
 	}
 
@@ -463,21 +488,53 @@ func (p *Plugin) runShout(ctx context.Context) (string, error) {
 					st = "失败"
 				}
 				p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: "青蛙", Message: "购买每日福利(1000蝌蚪)", Status: st, Feedback: fb})
-				summary = append(summary, fmt.Sprintf("[%s] 青蛙每日福利 -> %s", st, fb))
+				stBadge := "✅ 成功"
+				if st == "失败" {
+					failCnt++
+					stBadge = "❌ 失败"
+				} else {
+					okCnt++
+				}
+				detailRows = append(detailRows, []string{
+					webui.MDLink("青蛙", qwURL, 14),
+					"购买每日福利(1000蝌蚪)",
+					stBadge,
+					webui.MDCell(fb, 34),
+				})
 			}
 		}
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
-	msg := fmt.Sprintf("群聊区任务完成（共 %d 项）", len(summary))
-	if cfg.Notify && host != nil && len(summary) > 0 {
+	msg := fmt.Sprintf("群聊区任务完成：成功 %d 项，失败 %d 项", okCnt, failCnt)
+	if cfg.Notify && host != nil && len(detailRows) > 0 {
+		title := "💬 群聊区与每日福利完成"
+		if failCnt > 0 {
+			title = "⚠️ 群聊区与每日福利完成（存在失败）"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"✅ 成功", "❌ 失败", "📋 任务总数"},
+			[][]string{{
+				fmt.Sprintf("**%d 项**", okCnt),
+				fmt.Sprintf("**%d 项**", failCnt),
+				fmt.Sprintf("%d 项", okCnt+failCnt),
+			}},
+		))
+		sb.WriteString("\n")
+		sb.WriteString(webui.MDTable(
+			[]string{"站点", "执行内容", "状态", "站点反馈"},
+			detailRows,
+		))
+		sb.WriteString(fmt.Sprintf("\n⏰ %s", nowStr))
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "站点",
-			Title: msg,
-			Text:  strings.Join(summary, "\n"),
+			Title: title,
+			Text:  sb.String(),
 		})
 	}
 	return msg, nil

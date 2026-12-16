@@ -83,7 +83,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SaDiscoverSub",
 		StorageNamespace: "SaDiscoverSub",
 		Name:             "神医媒体订阅请求",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "sadiscoversub",
 	}
 }
@@ -258,7 +258,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "SaDiscoverSub",
 		Title:    "神医媒体订阅请求",
 		Subtitle: "接收 Emby 神医探索频道 library.subscribe Webhook 并自动查重与创建订阅",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
 		Notice:   "Emby Webhook 地址配置为：http://<MP地址>:<端口>/api/v1/plugin/proxy/SaDiscoverSub/webhook?token=<API_TOKEN>\n事件勾选：library.subscribe（神医媒体订阅请求）",
@@ -537,7 +537,7 @@ func (p *Plugin) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 			Time: time.Now().Format("2006-01-02 15:04:05"), Title: title, MediaType: mediaType, Season: season,
 			Status: "识别失败", Detail: "无法解析 TMDB 或豆瓣 ID", User: payload.User.Name,
 		})
-		p.notify(ctx, cfg, "神医订阅请求失败", fmt.Sprintf("影片：%s\n原因：无法识别 TMDB / 豆瓣 ID", title), poster)
+		p.notifyCard(ctx, cfg, "❌ 神医订阅请求失败", title, year, mediaType, season, payload.User.Name, tmdbID, doubanID, "无法识别 TMDB / 豆瓣 ID", poster)
 		webui.WriteOK(w, rec, "识别失败")
 		return
 	}
@@ -555,7 +555,7 @@ func (p *Plugin) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 			Time: time.Now().Format("2006-01-02 15:04:05"), Title: title, MediaType: mediaType, Season: season,
 			DoubanID: doubanID, TMDBID: tmdbID, Status: "媒体库已存在", Detail: existsResp.Reason, User: payload.User.Name,
 		})
-		p.notify(ctx, cfg, "神医订阅跳过（媒体库已存在）", fmt.Sprintf("影片：%s (%s)\n类型：%s", title, year, mediaType), poster)
+		p.notifyCard(ctx, cfg, "⏭️ 神医订阅跳过（媒体库已存在）", title, year, mediaType, season, payload.User.Name, tmdbID, doubanID, firstNonEmpty(existsResp.Reason, "媒体库已收录完整资源"), poster)
 		webui.WriteOK(w, rec, "媒体库已存在")
 		return
 	}
@@ -579,7 +579,7 @@ func (p *Plugin) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 			Time: time.Now().Format("2006-01-02 15:04:05"), Title: title, MediaType: mediaType, Season: season,
 			DoubanID: doubanID, TMDBID: tmdbID, Status: "订阅已存在", Detail: "已存在活跃订阅", User: payload.User.Name,
 		})
-		p.notify(ctx, cfg, "神医订阅跳过（订阅已存在）", fmt.Sprintf("影片：%s (%s)", title, year), poster)
+		p.notifyCard(ctx, cfg, "⏭️ 神医订阅跳过（订阅已存在）", title, year, mediaType, season, subUser, tmdbID, doubanID, "已存在活跃订阅", poster)
 		webui.WriteOK(w, rec, "订阅已存在")
 		return
 	}
@@ -608,7 +608,7 @@ func (p *Plugin) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 			Time: time.Now().Format("2006-01-02 15:04:05"), Title: title, MediaType: mediaType, Season: season,
 			DoubanID: doubanID, TMDBID: tmdbID, Status: "建订失败", Detail: errMsg, User: payload.User.Name,
 		})
-		p.notify(ctx, cfg, "神医订阅添加失败", fmt.Sprintf("影片：%s\n错误：%s", title, errMsg), poster)
+		p.notifyCard(ctx, cfg, "❌ 神医订阅添加失败", title, year, mediaType, season, subUser, tmdbID, doubanID, firstNonEmpty(errMsg, "订阅提交失败"), poster)
 		webui.WriteOK(w, rec, "建订失败")
 		return
 	}
@@ -622,7 +622,11 @@ func (p *Plugin) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 		Time: time.Now().Format("2006-01-02 15:04:05"), Title: title, MediaType: mediaType, Season: season,
 		DoubanID: doubanID, TMDBID: tmdbID, Status: statusLabel, Detail: detail, User: payload.User.Name,
 	})
-	p.notify(ctx, cfg, fmt.Sprintf("神医探索：%s", statusLabel), fmt.Sprintf("影片：%s (%s)\n类型：%s\n%s", title, year, mediaType, detail), poster)
+	icon := "🎬"
+	if statusLabel != "已添加订阅" {
+		icon = "⏭️"
+	}
+	p.notifyCard(ctx, cfg, fmt.Sprintf("%s 神医探索：%s", icon, statusLabel), title, year, mediaType, season, subUser, tmdbID, doubanID, detail, poster)
 	webui.WriteOK(w, rec, statusLabel)
 }
 
@@ -641,21 +645,59 @@ func (p *Plugin) record(ctx context.Context, item HistoryItem) HistoryItem {
 	return item
 }
 
-func (p *Plugin) notify(ctx context.Context, cfg Config, title, text, image string) {
+func (p *Plugin) notifyCard(ctx context.Context, cfg Config, header, title, year, mediaType string, season int, user string, tmdbID int, doubanID, result, image string) {
 	if !cfg.Message {
 		return
 	}
 	p.mu.RLock()
 	host := p.host
 	p.mu.RUnlock()
-	if host != nil {
-		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
-			MType: "订阅",
-			Title: title,
-			Text:  text,
-			Image: image,
-		})
+	if host == nil {
+		return
 	}
+	dispTitle := title
+	if year != "" {
+		dispTitle = fmt.Sprintf("%s (%s)", title, year)
+	}
+	lines := []string{
+		fmt.Sprintf("🎬 影片名称：%s", dispTitle),
+		fmt.Sprintf("📂 媒体类型：%s", firstNonEmpty(mediaType, "未知")),
+	}
+	if season > 0 {
+		lines = append(lines, fmt.Sprintf("📺 订阅季数：第 %d 季", season))
+	}
+	if user != "" {
+		lines = append(lines, fmt.Sprintf("👤 请求用户：%s", user))
+	}
+	link := ""
+	if tmdbID > 0 {
+		kind := "movie"
+		if mediaType == "电视剧" {
+			kind = "tv"
+		}
+		tmdbURL := fmt.Sprintf("https://www.themoviedb.org/%s/%d", kind, tmdbID)
+		lines = append(lines, fmt.Sprintf("🎞️ TMDB：[%d](%s)", tmdbID, tmdbURL))
+		link = tmdbURL
+	}
+	if doubanID != "" {
+		dbURL := "https://movie.douban.com/subject/" + doubanID + "/"
+		lines = append(lines, fmt.Sprintf("🫛 豆瓣：[%s](%s)", doubanID, dbURL))
+		if link == "" {
+			link = dbURL
+		}
+	}
+	if result != "" {
+		lines = append(lines, fmt.Sprintf("📋 处理结果：%s", result))
+	}
+	lines = append(lines, fmt.Sprintf("⏰ 处理时间：%s", time.Now().Format("2006-01-02 15:04:05")))
+
+	_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: "订阅",
+		Title: fmt.Sprintf("%s · %s", header, dispTitle),
+		Text:  strings.Join(lines, "\n"),
+		Image: image,
+		Link:  link,
+	})
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -87,7 +87,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SiteRefresh",
 		StorageNamespace: "SiteRefresh",
 		Name:             "站点自动更新",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "siterefresh",
 	}
 }
@@ -294,7 +294,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "SiteRefresh",
 		Title:    "站点自动更新",
 		Subtitle: "定时检测 Cookie 有效性，失效时自动尝试登录（支持 FlareSolverr 过盾）并加密写回本地 CookieCloud",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -342,7 +342,7 @@ func (p *Plugin) runRefresh(ctx context.Context) (string, error) {
 	cli := &http.Client{Timeout: 25 * time.Second}
 	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	validCnt, refreshedCnt, failedCnt := 0, 0, 0
-	var notes []string
+	var detailRows [][]string
 
 	for _, line := range lines {
 		parts := strings.Split(line, "|")
@@ -380,7 +380,7 @@ func (p *Plugin) runRefresh(ctx context.Context) (string, error) {
 				detail = ferr.Error()
 			}
 			p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: domain, Status: "刷新失败", Detail: detail})
-			notes = append(notes, fmt.Sprintf("[失败] %s: %s", domain, detail))
+			detailRows = append(detailRows, []string{webui.MDLink(domain, baseURL, 24), "❌ 刷新失败", webui.MDCell(detail, 34)})
 			continue
 		}
 
@@ -389,21 +389,43 @@ func (p *Plugin) runRefresh(ctx context.Context) (string, error) {
 			if uerr := cc.UpdateDomainCookies(ctx, domain, entries); uerr != nil {
 				failedCnt++
 				p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: domain, Status: "回写失败", Detail: uerr.Error()})
+				detailRows = append(detailRows, []string{webui.MDLink(domain, baseURL, 24), "❌ 回写失败", webui.MDCell(uerr.Error(), 34)})
 				continue
 			}
 		}
 		refreshedCnt++
 		p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), Site: domain, Status: "已刷新", Detail: "已登录并加密更新本地 CookieCloud"})
-		notes = append(notes, fmt.Sprintf("[已刷新] %s Cookie 已更新至 CookieCloud", domain))
+		detailRows = append(detailRows, []string{webui.MDLink(domain, baseURL, 24), "🔄 已刷新", "已登录并同步至 CookieCloud"})
 	}
 
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
-	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
+	p.lastRun = nowStr
 	p.mu.Unlock()
 
 	msg := fmt.Sprintf("站点 Cookie 巡检完成：有效 %d，已刷新 %d，失败 %d", validCnt, refreshedCnt, failedCnt)
-	if cfg.Notify && host != nil && len(notes) > 0 {
-		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{MType: "站点", Title: msg, Text: strings.Join(notes, "\n")})
+	if cfg.Notify && host != nil && len(detailRows) > 0 {
+		title := "🍪 站点 Cookie 自动刷新完成"
+		if failedCnt > 0 {
+			title = "⚠️ 站点 Cookie 巡检存在异常"
+		}
+		var sb strings.Builder
+		sb.WriteString(webui.MDTable(
+			[]string{"✅ 仍有效", "🔄 已刷新", "❌ 失败"},
+			[][]string{{
+				fmt.Sprintf("%d 站", validCnt),
+				fmt.Sprintf("**%d 站**", refreshedCnt),
+				fmt.Sprintf("**%d 站**", failedCnt),
+			}},
+		))
+		sb.WriteString("\n")
+		sb.WriteString(webui.MDTable([]string{"站点域名", "状态", "详情"}, detailRows))
+		sb.WriteString(fmt.Sprintf("\n⏰ %s", nowStr))
+		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+			MType: "站点",
+			Title: title,
+			Text:  sb.String(),
+		})
 	}
 	return msg, nil
 }
