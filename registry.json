@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T10:46:07Z",
+  "updated_at": "2026-12-16T11:17:04Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -39,7 +39,7 @@
     {
       "id": "DoubanSync",
       "name": "豆瓣想看",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时同步豆瓣用户想看 RSS 数据，经 TMDB 匹配与媒体库查重后自动添加订阅（移植自 jxxghp/MoviePilot-Plugins）。",
@@ -61,14 +61,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/DoubanSync-1.0.4-linux-amd64.tar.gz",
-          "sha256": "2f3b92b49f85b1d7f7e141595f695073b26201d7583ea437344622924b1229f2",
-          "size": 3500113
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.8/DoubanSync-1.0.5-linux-amd64.tar.gz",
+          "sha256": "17e0eba3ba1b33c52ca156a1b31da75d210e6a4abf66efac9b84e45e6ae053c2",
+          "size": 3513046
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/DoubanSync-1.0.4-linux-arm64.tar.gz",
-          "sha256": "e05f7b847c90d0af7165518f80a325bf623ded7dbb762293ada8c84b544e5ef5",
-          "size": 3156698
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.8/DoubanSync-1.0.5-linux-arm64.tar.gz",
+          "sha256": "9902dc1e2f942a3948a8c92058fa05bf5dfc88b334e1357498369b05fbce90f8",
+          "size": 3169367
         }
       }
     },

@@ -3,7 +3,7 @@ runtime: binary
 id: DoubanSync
 storage_namespace: DoubanSync
 name: 豆瓣想看
-version: 1.0.4
+version: 1.0.5
 min_core_version: "1.0.0"
 description: 定时同步豆瓣用户想看 RSS 数据，经 TMDB 匹配与媒体库查重后自动添加订阅（移植自 jxxghp/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of jxxghp)
