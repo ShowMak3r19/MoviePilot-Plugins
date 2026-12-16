@@ -1,0 +1,52 @@
+api_version: 1
+runtime: binary
+id: SubscribeAssistantMod
+storage_namespace: SubscribeAssistantMod
+name: 订阅助手魔改版
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 订阅全生命周期自动化管理：未开播剧集自动暂停/待定、开播自动恢复、下载中防重复暂挂、以及按元数据定时巡检洗版状态（移植自 InfinityPacer & Seed680）。
+author: ShowMak3r19 (port of InfinityPacer, Seed680)
+author_url: https://github.com/InfinityPacer/MoviePilot-Plugins
+label: 订阅,自动化,待定,洗版
+order: 43
+auth_level: 1
+binary: subscribeassistantmod
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - metadata:read
+  - downloader:read
+  - mediaserver:read
+  - subscribe:read
+  - subscribe:write
+  - notify:send
+  - ui:esm
+events:
+  - download.added
+  - transfer.complete
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: SubscribeAssistantMetaCheck
+    name: 订阅元数据与开播待定巡检
+    expr: "0 */3 * * *"
+    action: /run
+    description: 检查活跃/暂停订阅的开播时间与下载状态，自动切换暂停与恢复
+sidebar_nav:
+  - nav_key: main
+    title: 订阅助手魔改版
+    icon: sliders
+    section: automation
+    permission: manage
+    order: 43
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe

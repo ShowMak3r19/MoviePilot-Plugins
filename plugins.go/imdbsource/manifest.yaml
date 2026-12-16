@@ -1,0 +1,48 @@
+api_version: 1
+runtime: binary
+id: ImdbSource
+storage_namespace: ImdbSource
+name: IMDb源与探索
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 提供 IMDb 热门榜单与分类（Anime/Documentary/Sitcom 等）探索、IMDb ID 转 TMDB 识别以及一键提交订阅能力（移植自 wumode/MoviePilot-Plugins）。
+author: ShowMak3r19 (port of wumode)
+author_url: https://github.com/wumode/MoviePilot-Plugins
+label: 探索,IMDb,元数据,订阅
+order: 45
+auth_level: 1
+binary: imdbsource
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - metadata:read
+  - mediaserver:read
+  - subscribe:read
+  - subscribe:write
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: ImdbRefreshJob
+    name: IMDb 榜单缓存定时刷新
+    expr: "0 */10 * * *"
+    action: /run
+    description: 定时刷新 IMDb 热门电影/剧集榜单缓存
+sidebar_nav:
+  - nav_key: main
+    title: IMDb探索
+    icon: star
+    section: automation
+    permission: user
+    order: 45
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe

@@ -1,0 +1,44 @@
+api_version: 1
+runtime: binary
+id: SiteRefresh
+storage_namespace: SiteRefresh
+name: 站点自动更新
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie & UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。
+author: ShowMak3r19 (port of thsrite)
+author_url: https://github.com/thsrite/MoviePilot-Plugins
+label: 站点,Cookie,保活,FlareSolverr
+order: 52
+auth_level: 1
+binary: siterefresh
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: SiteRefreshJob
+    name: 站点 Cookie 巡检与自动刷新
+    expr: "30 2 * * *"
+    action: /run
+    description: 检查已配置站点的 Cookie 有效性并在失效时自动登录刷新回写 CookieCloud
+sidebar_nav:
+  - nav_key: main
+    title: 站点自动更新
+    icon: refresh-cw
+    section: automation
+    permission: manage
+    order: 52
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe

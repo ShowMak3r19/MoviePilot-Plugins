@@ -1,0 +1,61 @@
+name: Build & Publish MoviePilot-Neo-Go Plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag for Go plugin artifacts (e.g. go-plugins-v1.0.1)"
+        required: true
+        default: "go-plugins-v1.0.1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.27
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Build mp-neo CLI
+        run: |
+          git clone --depth 1 https://github.com/4Nest/moviepilot-neo-go.git /tmp/mp-neo-src
+          (cd /tmp/mp-neo-src && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo)
+          chmod +x /tmp/mp-neo
+
+      - name: Validate & Pack all Go plugins
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${{ github.workspace }}/dist-go-plugins"
+          mkdir -p "$OUT_DIR"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          PLUGINS="sadiscoversub doubansync mediaservermsgai subscribeassistantmod ffprobenamingsupplement imdbsource autosignin groupchatzone hanhanrescueseeding iyuuautoseed torrenttransfer removelink siterefresh"
+          cd plugins.go
+          for p in $PLUGINS; do
+            CGO_ENABLED=0 go build -trimpath -o "$p/$p" "./$p"
+            /tmp/mp-neo plugin validate --core-version v1.0.1 "./$p"
+            rm -f "$p/$p"
+            /tmp/mp-neo plugin pack "./$p" \
+              --out "$OUT_DIR" \
+              --targets "linux/amd64,linux/arm64" \
+              --base-url "$BASE_URL" \
+              --registry "${{ github.workspace }}/registry.json" \
+              --registry-name "ShowMak3r19 MoviePilot-Neo-Go 插件源" \
+              --publisher "ShowMak3r19"
+          done
+
+      - name: Publish Release Artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: "MoviePilot-Neo-Go Plugins (${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }})"
+          files: dist-go-plugins/*.tar.gz

@@ -1,0 +1,46 @@
+api_version: 1
+runtime: binary
+id: RemoveLink
+storage_namespace: RemoveLink
+name: 清理媒体文件
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 监控本地硬链接与媒体库目录 inode 索引，当任一侧视频文件被删除时延迟联动清理同 inode 硬链、关联刮削文件（NFO/海报/字幕）及下载器种子（移植自 DzAvril/MoviePilot-Plugins）。
+author: ShowMak3r19 (port of DzAvril)
+author_url: https://github.com/DzAvril/MoviePilot-Plugins
+label: 媒体库,硬链接,清理,联动
+order: 51
+auth_level: 1
+binary: removelink
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - downloader:read
+  - downloader:write
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: RemoveLinkScanJob
+    name: 硬链目录差异巡检与联动清理
+    expr: "*/5 * * * *"
+    action: /run
+    description: 对比监控目录 inode 快照，自动清理已删除媒体文件的同 inode 硬链、刮削伴生文件与种子
+sidebar_nav:
+  - nav_key: main
+    title: 清理媒体文件
+    icon: trash-2
+    section: organize
+    permission: manage
+    order: 51
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe

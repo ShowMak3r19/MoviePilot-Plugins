@@ -1,0 +1,44 @@
+api_version: 1
+runtime: binary
+id: GroupChatZone
+storage_namespace: GroupChatZone
+name: 群聊区
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 定时执行 PT 站点群聊区喊话（如青蛙求上传）、解析反馈并自动领取青蛙每日 1000 蝌蚪福利，通过本地 CookieCloud 自动获取 Cookie（移植自 KoWming/MoviePilot-Plugins）。
+author: ShowMak3r19 (port of KoWming)
+author_url: https://github.com/KoWming/MoviePilot-Plugins
+label: 站点,群聊区,喊话,青蛙
+order: 47
+auth_level: 1
+binary: groupchatzone
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: GroupChatZoneJob
+    name: 群聊区定时喊话与每日福利
+    expr: "0 3 * * *"
+    action: /run
+    description: 按配置定时在指定站点群聊区喊话并领取每日福利
+sidebar_nav:
+  - nav_key: main
+    title: 群聊区
+    icon: message-circle
+    section: automation
+    permission: manage
+    order: 47
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe

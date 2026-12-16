@@ -1,0 +1,44 @@
+api_version: 1
+runtime: binary
+id: HanHanRescueSeeding
+storage_namespace: HanHanRescueSeeding
+name: 憨憨保种区
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 定时扫描憨憨保种区低做种数种子（如 1-4 人做种），自动下载并推送至 qBittorrent/Transmission 强制保种，支持标签、保存路径、单轮上限与历史去重（移植自 Seed680/MoviePilot-Plugins）。
+author: ShowMak3r19 (port of Seed680)
+author_url: https://github.com/Seed680/MoviePilot-Plugins
+label: 保种,憨憨,PT,下载器
+order: 48
+auth_level: 1
+binary: hanhanrescueseeding
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 256
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 4
+cron_jobs:
+  - id: HanHanRescueJob
+    name: 憨憨保种区定时救种
+    expr: "11 14 * * *"
+    action: /run
+    description: 扫描憨憨保种区低做种种子并自动下发下载器保种
+sidebar_nav:
+  - nav_key: main
+    title: 憨憨保种区
+    icon: life-buoy
+    section: automation
+    permission: manage
+    order: 48
+ui:
+  mode: hybrid
+  iframe_entry: ui/index.html
+  mount_protocol: iframe
