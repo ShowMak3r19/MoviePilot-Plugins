@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T05:14:09Z",
+  "updated_at": "2026-12-16T06:04:03Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -252,7 +252,7 @@
     {
       "id": "MediaServerMsgAI",
       "name": "媒体库服务器通知AI版",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "api_version": 1,
       "runtime": "binary",
       "description": "接收 Emby/Jellyfin Webhook，基于 TMDB 元数据推送清爽版入库/播放/登录/评分通知，支持剧集智能时间窗聚合与连续集号合并（移植自 jxxghp/MoviePilot-Plugins AI 版）。",
@@ -272,14 +272,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.1/MediaServerMsgAI-1.0.1-linux-amd64.tar.gz",
-          "sha256": "9b9679a13b8456ffdcaa03aabfc3a25c27ac80e860e821ebd2b5c9360efc8591",
-          "size": 3470790
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.2/MediaServerMsgAI-1.0.2-linux-amd64.tar.gz",
+          "sha256": "0fcbc22f5a701bd3ff9279e016dfc80c828e467c93d8b408ac4c9963aa0020f5",
+          "size": 3486907
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.1/MediaServerMsgAI-1.0.1-linux-arm64.tar.gz",
-          "sha256": "5e4fdecc5433a538888ced43f2be04068d9f318dba9986568139da7a06f2ed6c",
-          "size": 3127498
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.2/MediaServerMsgAI-1.0.2-linux-arm64.tar.gz",
+          "sha256": "7a358898f4663ac97ace52d9c759f391e5307b6c36e360a9c696832f2bc84032",
+          "size": 3140873
         }
       }
     },
@@ -362,7 +362,7 @@
       "version": "1.0.1",
       "api_version": 1,
       "runtime": "binary",
-      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie \u0026 UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
+      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie & UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
       "author": "ShowMak3r19 (port of thsrite)",
       "author_url": "https://github.com/thsrite/MoviePilot-Plugins",
       "label": "站点,Cookie,保活,FlareSolverr",
@@ -395,7 +395,7 @@
       "version": "1.0.1",
       "api_version": 1,
       "runtime": "binary",
-      "description": "订阅全生命周期自动化管理：未开播剧集自动暂停/待定、开播自动恢复、下载中防重复暂挂、以及按元数据定时巡检洗版状态（移植自 InfinityPacer \u0026 Seed680）。",
+      "description": "订阅全生命周期自动化管理：未开播剧集自动暂停/待定、开播自动恢复、下载中防重复暂挂、以及按元数据定时巡检洗版状态（移植自 InfinityPacer & Seed680）。",
       "author": "ShowMak3r19 (port of InfinityPacer, Seed680)",
       "author_url": "https://github.com/InfinityPacer/MoviePilot-Plugins",
       "label": "订阅,自动化,待定,洗版",

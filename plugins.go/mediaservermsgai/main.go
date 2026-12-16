@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,9 +22,89 @@ import (
 )
 
 const (
-	kvHistoryKey = "history"
-	maxHistory   = 150
+	kvHistoryKey           = "msgai_history"
+	maxHistory             = 80
+	defaultOverviewMaxLen  = 150
+	defaultEmbyFallbackImg = "https://raw.githubusercontent.com/qqcomeup/MoviePilot-Plugins/bb3ca257f74cf000640f9ebadab257bb0850baac/icons/11-11.jpg"
 )
+
+var (
+	rePathTMDBID  = regexp.MustCompile(`(?i)[\[{](?:tmdbid|tmdb)[=-](\d+)[\]}]`)
+	reSeasonDir   = regexp.MustCompile(`(?i)^(?:Season|季|S\d)`)
+	reDescEpRange = regexp.MustCompile(`(?i)S\d+\s*E\d+`)
+)
+
+// Country/region mapping supporting both ISO-3166 codes and Emby English country names.
+var countryCNMap = map[string]string{
+	"CN": "中国大陆", "CHINA": "中国大陆", "MAINLAND CHINA": "中国大陆",
+	"US": "美国", "USA": "美国", "UNITED STATES": "美国", "UNITED STATES OF AMERICA": "美国",
+	"JP": "日本", "JAPAN": "日本",
+	"KR": "韩国", "SOUTH KOREA": "韩国", "KOREA": "韩国",
+	"HK": "中国香港", "HONG KONG": "中国香港",
+	"TW": "中国台湾", "TAIWAN": "中国台湾",
+	"GB": "英国", "UK": "英国", "UNITED KINGDOM": "英国",
+	"FR": "法国", "FRANCE": "法国",
+	"DE": "德国", "GERMANY": "德国",
+	"IT": "意大利", "ITALY": "意大利",
+	"ES": "西班牙", "SPAIN": "西班牙",
+	"IN": "印度", "INDIA": "印度",
+	"TH": "泰国", "THAILAND": "泰国",
+	"RU": "俄罗斯", "RUSSIA": "俄罗斯",
+	"CA": "加拿大", "CANADA": "加拿大",
+	"AU": "澳大利亚", "AUSTRALIA": "澳大利亚",
+	"SG": "新加坡", "SINGAPORE": "新加坡",
+	"MY": "马来西亚", "MALAYSIA": "马来西亚",
+	"VN": "越南", "VIETNAM": "越南",
+	"PH": "菲律宾", "PHILIPPINES": "菲律宾",
+	"ID": "印度尼西亚", "INDONESIA": "印度尼西亚",
+	"BR": "巴西", "BRAZIL": "巴西",
+	"MX": "墨西哥", "MEXICO": "墨西哥",
+	"AR": "阿根廷", "ARGENTINA": "阿根廷",
+	"NL": "荷兰", "NETHERLANDS": "荷兰",
+	"BE": "比利时", "BELGIUM": "比利时",
+	"SE": "瑞典", "SWEDEN": "瑞典",
+	"DK": "丹麦", "DENMARK": "丹麦",
+	"NO": "挪威", "NORWAY": "挪威",
+	"FI": "芬兰", "FINLAND": "芬兰",
+	"PL": "波兰", "POLAND": "波兰",
+	"TR": "土耳其", "TURKEY": "土耳其",
+	"IE": "爱尔兰", "IRELAND": "爱尔兰",
+	"NZ": "新西兰", "NEW ZEALAND": "新西兰",
+	"CH": "瑞士", "SWITZERLAND": "瑞士",
+	"AT": "奥地利", "AUSTRIA": "奥地利",
+}
+
+var statusCNMap = map[string]string{
+	"ended":            "已完结",
+	"returning series": "连载中",
+	"continuing":       "连载中",
+	"canceled":         "已取消",
+	"cancelled":        "已取消",
+	"in production":    "制作中",
+	"planned":          "计划中",
+	"released":         "已上映",
+}
+
+var webhookActionCN = map[string]string{
+	"library.new":               "已入库",
+	"system.webhooktest":        "测试",
+	"system.notificationtest":   "测试",
+	"playback.start":            "开始播放",
+	"playback.stop":             "停止播放",
+	"playback.pause":            "暂停播放",
+	"playback.unpause":          "继续播放",
+	"user.authenticated":        "登录成功",
+	"user.authenticationfailed": "登录失败",
+	"media.play":                "开始播放",
+	"media.stop":                "停止播放",
+	"media.pause":               "暂停播放",
+	"media.resume":              "继续播放",
+	"item.rate":                 "标记了",
+	"item.markplayed":           "标记已播放",
+	"item.markunplayed":         "标记未播放",
+	"playbackstart":             "开始播放",
+	"playbackstop":              "停止播放",
+}
 
 type Config struct {
 	Enabled              bool     `json:"enabled"`
@@ -29,6 +112,9 @@ type Config struct {
 	AggregateEnabled     bool     `json:"aggregate_enabled"`
 	AggregateTime        int      `json:"aggregate_time"`
 	SmartCategoryEnabled bool     `json:"smart_category_enabled"`
+	OverviewMaxLength    int      `json:"overview_max_length"`
+	EmbyHost             string   `json:"emby_host"`
+	EmbyAPIKey           string   `json:"emby_api_key"`
 }
 
 type HistoryItem struct {
@@ -37,6 +123,31 @@ type HistoryItem struct {
 	Title  string `json:"title"`
 	Detail string `json:"detail"`
 	Count  int    `json:"count"`
+}
+
+type embyPerson struct {
+	Name string `json:"Name"`
+	Type string `json:"Type"`
+}
+
+type embyItem struct {
+	ID                  string            `json:"Id"`
+	Name                string            `json:"Name"`
+	SeriesName          string            `json:"SeriesName"`
+	SeriesID            string            `json:"SeriesId"`
+	Type                string            `json:"Type"`
+	Path                string            `json:"Path"`
+	IsFolder            bool              `json:"IsFolder"`
+	ProductionYear      int               `json:"ProductionYear"`
+	IndexNumber         int               `json:"IndexNumber"`
+	ParentIndexNumber   int               `json:"ParentIndexNumber"`
+	CommunityRating     float64           `json:"CommunityRating"`
+	Status              string            `json:"Status"`
+	Genres              []string          `json:"Genres"`
+	ProductionLocations []string          `json:"ProductionLocations"`
+	Overview            string            `json:"Overview"`
+	ProviderIds         map[string]string `json:"ProviderIds"`
+	People              []embyPerson      `json:"People"`
 }
 
 type webhookEvent struct {
@@ -54,20 +165,7 @@ type webhookEvent struct {
 		DeviceName string `json:"DeviceName"`
 		RemoteEnd  string `json:"RemoteEndPoint"`
 	} `json:"Session"`
-	Item struct {
-		ID                string            `json:"Id"`
-		Name              string            `json:"Name"`
-		Type              string            `json:"Type"`
-		SeriesName        string            `json:"SeriesName"`
-		SeriesID          string            `json:"SeriesId"`
-		ProductionYear    int               `json:"ProductionYear"`
-		ParentIndexNumber int               `json:"ParentIndexNumber"`
-		IndexNumber       int               `json:"IndexNumber"`
-		Overview          string            `json:"Overview"`
-		CommunityRating   float64           `json:"CommunityRating"`
-		Genres            []string          `json:"Genres"`
-		ProviderIds       map[string]string `json:"ProviderIds"`
-	} `json:"Item"`
+	Item embyItem `json:"Item"`
 }
 
 type pendingBucket struct {
@@ -77,12 +175,14 @@ type pendingBucket struct {
 
 type Plugin struct {
 	mu      sync.RWMutex
-	aggMu   sync.Mutex
 	host    *pluginsdk.HostClient
+	httpCli *http.Client
 	cfg     Config
 	history []HistoryItem
-	buckets map[string]*pendingBucket
 	dedupe  map[string]time.Time
+
+	aggMu   sync.Mutex
+	buckets map[string]*pendingBucket
 }
 
 var (
@@ -94,27 +194,27 @@ var (
 func defaultTypes() []string {
 	return []string{
 		"library.new",
-		"playback.start",
-		"playback.stop",
-		"item.rate",
-		"user.authenticated",
-		"user.authenticationfailed",
-		"system.webhooktest",
-		"system.notificationtest",
+		"playback.start", "media.play", "playbackstart",
+		"playback.stop", "media.stop", "playbackstop",
+		"item.rate", "item.markplayed", "item.markunplayed",
+		"user.authenticated", "user.authenticationfailed",
+		"system.webhooktest", "system.notificationtest",
 	}
 }
 
 func NewPlugin() *Plugin {
 	return &Plugin{
+		httpCli: &http.Client{Timeout: 8 * time.Second},
 		cfg: Config{
 			Enabled:              false,
 			Types:                defaultTypes(),
 			AggregateEnabled:     true,
 			AggregateTime:        15,
 			SmartCategoryEnabled: true,
+			OverviewMaxLength:    defaultOverviewMaxLen,
 		},
-		buckets: make(map[string]*pendingBucket),
 		dedupe:  make(map[string]time.Time),
+		buckets: make(map[string]*pendingBucket),
 	}
 }
 
@@ -133,38 +233,9 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "MediaServerMsgAI",
 		StorageNamespace: "mediaservermsgai",
 		Name:             "媒体库服务器通知AI版",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "mediaservermsgai",
 	}
-}
-
-func normalizeTypes(raw any) []string {
-	var items []string
-	switch v := raw.(type) {
-	case []any:
-		for _, it := range v {
-			items = append(items, fmt.Sprint(it))
-		}
-	case []string:
-		items = v
-	case string:
-		items = webui.SplitCSV(v)
-	}
-	var out []string
-	seen := map[string]bool{}
-	for _, s := range items {
-		for _, seg := range strings.Split(s, "|") {
-			k := strings.ToLower(strings.TrimSpace(seg))
-			if k != "" && !seen[k] {
-				seen[k] = true
-				out = append(out, k)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return defaultTypes()
-	}
-	return out
 }
 
 func (p *Plugin) applyConfigMap(m map[string]any) {
@@ -172,15 +243,42 @@ func (p *Plugin) applyConfigMap(m map[string]any) {
 		return
 	}
 	p.cfg.Enabled = webui.AsBool(m, "enabled", p.cfg.Enabled)
-	if v, ok := m["types"]; ok && v != nil {
-		p.cfg.Types = normalizeTypes(v)
-	}
 	p.cfg.AggregateEnabled = webui.AsBool(m, "aggregate_enabled", p.cfg.AggregateEnabled)
 	p.cfg.AggregateTime = webui.AsInt(m, "aggregate_time", p.cfg.AggregateTime)
 	if p.cfg.AggregateTime <= 0 {
 		p.cfg.AggregateTime = 15
 	}
 	p.cfg.SmartCategoryEnabled = webui.AsBool(m, "smart_category_enabled", p.cfg.SmartCategoryEnabled)
+	p.cfg.OverviewMaxLength = webui.AsInt(m, "overview_max_length", p.cfg.OverviewMaxLength)
+	if p.cfg.OverviewMaxLength <= 0 {
+		p.cfg.OverviewMaxLength = defaultOverviewMaxLen
+	}
+	if h := strings.TrimRight(strings.TrimSpace(webui.AsString(m, "emby_host", "")), "/"); h != "" {
+		p.cfg.EmbyHost = h
+	}
+	if k := strings.TrimSpace(webui.AsString(m, "emby_api_key", "")); k != "" {
+		p.cfg.EmbyAPIKey = k
+	}
+	if raw, ok := m["types"]; ok && raw != nil {
+		var list []string
+		switch v := raw.(type) {
+		case []any:
+			for _, it := range v {
+				for _, seg := range strings.Split(fmt.Sprint(it), "|") {
+					if t := strings.TrimSpace(seg); t != "" {
+						list = append(list, strings.ToLower(t))
+					}
+				}
+			}
+		case string:
+			for _, seg := range webui.SplitCSV(strings.ReplaceAll(v, "|", ",")) {
+				list = append(list, strings.ToLower(seg))
+			}
+		}
+		if len(list) > 0 {
+			p.cfg.Types = list
+		}
+	}
 }
 
 func (p *Plugin) configMapLocked() map[string]any {
@@ -190,6 +288,9 @@ func (p *Plugin) configMapLocked() map[string]any {
 		"aggregate_enabled":      p.cfg.AggregateEnabled,
 		"aggregate_time":         p.cfg.AggregateTime,
 		"smart_category_enabled": p.cfg.SmartCategoryEnabled,
+		"overview_max_length":    p.cfg.OverviewMaxLength,
+		"emby_host":              p.cfg.EmbyHost,
+		"emby_api_key":           p.cfg.EmbyAPIKey,
 	}
 }
 
@@ -199,7 +300,6 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	p.applyConfigMap(req.Config)
 	en := p.cfg.Enabled
 	p.mu.Unlock()
-
 	if host != nil {
 		var saved []HistoryItem
 		if found, err := host.KVGet(ctx, kvHistoryKey, &saved); err == nil && found {
@@ -315,20 +415,24 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 	webui.WriteOK(w, webui.PanelState{
 		PluginID: "MediaServerMsgAI",
 		Title:    "媒体库服务器通知AI版",
-		Subtitle: "接收 Emby Webhook，融合 TMDB 元数据与剧集聚合推送清爽版消息通知",
-		Version:  "1.0.1",
+		Subtitle: "接收 Emby Webhook，融合 Emby 详情与 TMDB 元数据，按原版清爽排版与剧集聚合推送通知",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
-		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>\n事件可勾选：library.new, playback.start, playback.stop, user.authenticated 等",
+		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>&source=Emby\n配置 Emby 地址与 API Key 可自动补全演员、地区、连载状态与路径分类。",
 		KPIs: []webui.KPI{
 			{Label: "已推送条数", Value: len(hist)},
 			{Label: "剧集聚合窗口(秒)", Value: cfg.AggregateTime},
+			{Label: "Emby 详情增强", Value: map[bool]string{true: "已启用", false: "未配置"}[cfg.EmbyHost != "" && cfg.EmbyAPIKey != ""]},
 		},
 		Fields: []webui.FieldSpec{
 			{Key: "enabled", Label: "启用插件", Type: "boolean", Default: false},
 			{Key: "aggregate_enabled", Label: "启用剧集入库聚合", Type: "boolean", Default: true},
 			{Key: "aggregate_time", Label: "聚合等待秒数", Type: "number", Default: 15},
 			{Key: "smart_category_enabled", Label: "启用智能分类标签", Type: "boolean", Default: true},
+			{Key: "overview_max_length", Label: "简介最大字数", Type: "number", Default: defaultOverviewMaxLen},
+			{Key: "emby_host", Label: "Emby 地址（用于补全演员/地区/状态）", Type: "text", Placeholder: "http://192.168.0.106:8096"},
+			{Key: "emby_api_key", Label: "Emby API Key", Type: "password"},
 			{Key: "types", Label: "监听事件列表（逗号分隔）", Type: "textarea", Full: true, Default: strings.Join(defaultTypes(), ",")},
 		},
 		Config: cfgMap,
@@ -394,6 +498,403 @@ func (p *Plugin) enqueueAggregate(seriesKey string, ev *webhookEvent, wait time.
 	})
 }
 
+type richMeta struct {
+	TMDBID   int
+	TMDBURL  string
+	Title    string
+	Year     string
+	Category string
+	Rating   float64
+	Region   string
+	Status   string
+	Genres   []string
+	Actors   []string
+	Overview string
+	ImageURL string
+}
+
+func (p *Plugin) fetchEmbyItem(ctx context.Context, itemID string) *embyItem {
+	p.mu.RLock()
+	host := p.cfg.EmbyHost
+	apiKey := p.cfg.EmbyAPIKey
+	p.mu.RUnlock()
+	if host == "" || apiKey == "" || strings.TrimSpace(itemID) == "" {
+		return nil
+	}
+	u := fmt.Sprintf("%s/emby/Items?Ids=%s&Fields=ProviderIds,Overview,Genres,People,ProductionLocations,Path,Status,Studios,ProductionYear,CommunityRating&api_key=%s",
+		host, url.QueryEscape(itemID), url.QueryEscape(apiKey))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := p.httpCli.Do(req)
+	if err != nil || resp == nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var body struct {
+		Items []embyItem `json:"Items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&body); err != nil || len(body.Items) == 0 {
+		return nil
+	}
+	return &body.Items[0]
+}
+
+func normalizeTMDBImage(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		return s
+	}
+	if strings.HasPrefix(s, "/") {
+		return "https://image.tmdb.org/t/p/w500" + s
+	}
+	return "https://image.tmdb.org/t/p/w500/" + s
+}
+
+func mapCountriesToCN(raw []string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, c := range raw {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		cn, ok := countryCNMap[strings.ToUpper(c)]
+		if !ok {
+			cn = c
+		}
+		if !seen[cn] {
+			seen[cn] = true
+			out = append(out, cn)
+			if len(out) >= 2 {
+				break
+			}
+		}
+	}
+	return strings.Join(out, "、")
+}
+
+func mapStatusToCN(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if cn, ok := statusCNMap[strings.ToLower(s)]; ok {
+		return cn
+	}
+	return s
+}
+
+func extractCategoryFromPath(rawPath, mediaType string, isFolder bool) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = path.Clean(p)
+	if isFolder && mediaType == "tv" {
+		cat := path.Base(path.Dir(p))
+		if cat != "" && cat != "." && cat != "/" {
+			return cat
+		}
+	}
+	curDir := path.Dir(p)
+	if reSeasonDir.MatchString(path.Base(curDir)) {
+		curDir = path.Dir(curDir)
+	}
+	cat := path.Base(path.Dir(curDir))
+	if cat == "" || cat == "." || cat == "/" || cat == "media" || cat == "媒体库" || cat == "更新媒体库" || cat == "电影" || cat == "电视剧" {
+		return ""
+	}
+	return cat
+}
+
+func inferSmartCategory(mediaType, region string, genres []string) string {
+	gLower := strings.ToLower(strings.Join(genres, ","))
+	isAnim := strings.Contains(gLower, "动画") || strings.Contains(gLower, "animation")
+	isVariety := strings.Contains(gLower, "真人秀") || strings.Contains(gLower, "脱口秀") || strings.Contains(gLower, "reality") || strings.Contains(gLower, "talk")
+	isDoc := strings.Contains(gLower, "纪录") || strings.Contains(gLower, "documentary")
+	isCN := strings.Contains(region, "中国")
+	isJP := strings.Contains(region, "日本")
+	isKR := strings.Contains(region, "韩国")
+
+	if mediaType == "movie" {
+		if isAnim {
+			return "动画电影"
+		}
+		if isCN {
+			return "华语电影"
+		}
+		if region != "" {
+			return "外语电影"
+		}
+		return "电影"
+	}
+	if isVariety {
+		return "综艺"
+	}
+	if isAnim {
+		if isJP {
+			return "日番"
+		}
+		return "动漫"
+	}
+	if isDoc {
+		return "纪录片"
+	}
+	if isCN {
+		return "国产剧"
+	}
+	if isJP || isKR {
+		return "日韩剧"
+	}
+	if region != "" {
+		return "欧美剧"
+	}
+	return "剧集"
+}
+
+func getServerNameCN(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		name = "Nas"
+	}
+	if !strings.HasSuffix(strings.ToLower(name), "emby") {
+		name += "Emby"
+	}
+	return name
+}
+
+func (p *Plugin) enrichMetadata(ctx context.Context, ev *webhookEvent, mediaType, baseTitle string) richMeta {
+	p.mu.RLock()
+	host := p.host
+	smartCat := p.cfg.SmartCategoryEnabled
+	p.mu.RUnlock()
+
+	out := richMeta{
+		Title:    baseTitle,
+		Rating:   ev.Item.CommunityRating,
+		Genres:   append([]string(nil), ev.Item.Genres...),
+		Overview: strings.TrimSpace(ev.Item.Overview),
+		Status:   mapStatusToCN(ev.Item.Status),
+		Region:   mapCountriesToCN(ev.Item.ProductionLocations),
+	}
+	if ev.Item.ProductionYear > 0 {
+		out.Year = strconv.Itoa(ev.Item.ProductionYear)
+	}
+	for _, pe := range ev.Item.People {
+		if strings.EqualFold(pe.Type, "Actor") && strings.TrimSpace(pe.Name) != "" {
+			out.Actors = append(out.Actors, strings.TrimSpace(pe.Name))
+			if len(out.Actors) >= 3 {
+				break
+			}
+		}
+	}
+	itemPath := ev.Item.Path
+	isFolder := ev.Item.IsFolder
+
+	// Extract TMDB ID from webhook ProviderIds or Path
+	for k, v := range ev.Item.ProviderIds {
+		if strings.EqualFold(k, "tmdb") {
+			out.TMDBID, _ = strconv.Atoi(strings.TrimSpace(v))
+			break
+		}
+	}
+	if out.TMDBID == 0 && itemPath != "" {
+		if m := rePathTMDBID.FindStringSubmatch(itemPath); len(m) == 2 {
+			out.TMDBID, _ = strconv.Atoi(m[1])
+		}
+	}
+
+	// Enrich from local Emby API (Series item preferred for TV episodes to get actors/region/status/TMDB)
+	lookupID := ev.Item.ID
+	if mediaType == "tv" && strings.TrimSpace(ev.Item.SeriesID) != "" {
+		lookupID = ev.Item.SeriesID
+	}
+	if detail := p.fetchEmbyItem(ctx, lookupID); detail != nil {
+		if out.TMDBID == 0 {
+			for k, v := range detail.ProviderIds {
+				if strings.EqualFold(k, "tmdb") {
+					out.TMDBID, _ = strconv.Atoi(strings.TrimSpace(v))
+					break
+				}
+			}
+		}
+		if detail.ProductionYear > 0 && out.Year == "" {
+			out.Year = strconv.Itoa(detail.ProductionYear)
+		}
+		if detail.CommunityRating > 0 && out.Rating == 0 {
+			out.Rating = detail.CommunityRating
+		}
+		if out.Status == "" {
+			out.Status = mapStatusToCN(detail.Status)
+		}
+		if out.Region == "" {
+			out.Region = mapCountriesToCN(detail.ProductionLocations)
+		}
+		if len(out.Genres) == 0 && len(detail.Genres) > 0 {
+			out.Genres = append([]string(nil), detail.Genres...)
+		}
+		if len(out.Actors) == 0 {
+			for _, pe := range detail.People {
+				if strings.EqualFold(pe.Type, "Actor") && strings.TrimSpace(pe.Name) != "" {
+					out.Actors = append(out.Actors, strings.TrimSpace(pe.Name))
+					if len(out.Actors) >= 3 {
+						break
+					}
+				}
+			}
+		}
+		if out.Overview == "" {
+			out.Overview = strings.TrimSpace(detail.Overview)
+		}
+		if itemPath == "" {
+			itemPath = detail.Path
+			isFolder = detail.IsFolder
+		}
+		if out.TMDBID == 0 && detail.Path != "" {
+			if m := rePathTMDBID.FindStringSubmatch(detail.Path); len(m) == 2 {
+				out.TMDBID, _ = strconv.Atoi(m[1])
+			}
+		}
+	}
+
+	// Enrich from host TMDB metadata (authoritative Chinese overview, backdrop, rating, genres)
+	if host != nil {
+		var meta *pluginsdk.TMDBMetadataResponse
+		if out.TMDBID > 0 {
+			if m, err := host.GetTMDBMetadata(ctx, mediaType, out.TMDBID, "zh-CN"); err == nil && m != nil && m.TMDBID > 0 {
+				meta = m
+			}
+		}
+		if meta == nil && baseTitle != "" {
+			mt := "电影"
+			if mediaType == "tv" {
+				mt = "电视剧"
+			}
+			if m, err := host.MatchTMDBMetadata(ctx, pluginsdk.TMDBMatchRequest{Name: baseTitle, Year: out.Year, MediaType: mt}); err == nil && m != nil && m.TMDBID > 0 {
+				meta = m
+			}
+		}
+		if meta != nil {
+			if meta.TMDBID > 0 {
+				out.TMDBID = meta.TMDBID
+			}
+			if strings.TrimSpace(meta.Title) != "" {
+				out.Title = strings.TrimSpace(meta.Title)
+			}
+			if strings.TrimSpace(meta.Year) != "" {
+				out.Year = strings.TrimSpace(meta.Year)
+			}
+			if meta.VoteAverage > 0 {
+				out.Rating = meta.VoteAverage
+			}
+			if len(meta.Genres) > 0 {
+				out.Genres = append([]string(nil), meta.Genres...)
+			}
+			if strings.TrimSpace(meta.Overview) != "" {
+				out.Overview = strings.TrimSpace(meta.Overview)
+			}
+			// Prefer widescreen BackdropPath over vertical PosterPath (matching legacy mediaservermsgai)
+			if bg := normalizeTMDBImage(meta.BackdropPath); bg != "" {
+				out.ImageURL = bg
+			} else if ps := normalizeTMDBImage(meta.PosterPath); ps != "" {
+				out.ImageURL = ps
+			}
+		}
+	}
+
+	if out.TMDBID > 0 {
+		out.TMDBURL = fmt.Sprintf("https://www.themoviedb.org/%s/%d", mediaType, out.TMDBID)
+	}
+	if out.ImageURL == "" {
+		out.ImageURL = defaultEmbyFallbackImg
+	}
+
+	// Category: prefer exact Emby library folder category from path, fallback to smart category
+	out.Category = extractCategoryFromPath(itemPath, mediaType, isFolder)
+	if out.Category == "" && smartCat {
+		out.Category = inferSmartCategory(mediaType, out.Region, out.Genres)
+	}
+	return out
+}
+
+func (p *Plugin) buildFormattedBody(meta richMeta, seasonEp string, ev *webhookEvent) string {
+	p.mu.RLock()
+	maxOv := p.cfg.OverviewMaxLength
+	p.mu.RUnlock()
+	if maxOv <= 0 {
+		maxOv = defaultOverviewMaxLen
+	}
+
+	var lines []string
+	lines = append(lines, fmt.Sprintf("⏰ 时间：%s", time.Now().Format("2006-01-02 15:04:05")))
+	if meta.Category != "" {
+		lines = append(lines, fmt.Sprintf("📂 分类：%s", meta.Category))
+	}
+	if seasonEp != "" {
+		lines = append(lines, fmt.Sprintf("📺 季集：%s", seasonEp))
+	}
+	if meta.Rating > 0 {
+		lines = append(lines, fmt.Sprintf("⭐️ 评分：%.1f/10", meta.Rating))
+	}
+	if meta.Region != "" {
+		lines = append(lines, fmt.Sprintf("🏳️ 地区：%s", meta.Region))
+	}
+	if meta.Status != "" {
+		lines = append(lines, fmt.Sprintf("📡 状态：%s", meta.Status))
+	}
+	if len(meta.Genres) > 0 {
+		g := meta.Genres
+		if len(g) > 3 {
+			g = g[:3]
+		}
+		lines = append(lines, fmt.Sprintf("🎭 类型：%s", strings.Join(g, "、")))
+	}
+	if len(meta.Actors) > 0 {
+		a := meta.Actors
+		if len(a) > 3 {
+			a = a[:3]
+		}
+		lines = append(lines, fmt.Sprintf("🎬 演员：%s", strings.Join(a, "、")))
+	}
+	if ev != nil {
+		if strings.TrimSpace(ev.User.Name) != "" {
+			lines = append(lines, fmt.Sprintf("👤 用户：%s", strings.TrimSpace(ev.User.Name)))
+		}
+		if dev := strings.TrimSpace(strings.TrimSpace(ev.Session.Client) + " " + strings.TrimSpace(ev.Session.DeviceName)); dev != "" {
+			lines = append(lines, fmt.Sprintf("📱 设备：%s", dev))
+		}
+		if strings.TrimSpace(ev.Session.RemoteEnd) != "" {
+			lines = append(lines, fmt.Sprintf("🌐 IP：%s", strings.TrimSpace(ev.Session.RemoteEnd)))
+		}
+	}
+	if ov := strings.TrimSpace(meta.Overview); ov != "" {
+		runes := []rune(ov)
+		if len(runes) > maxOv {
+			ov = strings.TrimSpace(string(runes[:maxOv])) + "..."
+		}
+		lines = append(lines, fmt.Sprintf("📖 剧情简介：%s", ov))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatTitleWithYear(name, year string) string {
+	n := strings.TrimSpace(name)
+	y := strings.TrimSpace(year)
+	if y != "" && !strings.Contains(n, "("+y+")") && !strings.Contains(n, y) {
+		return fmt.Sprintf("%s (%s)", n, y)
+	}
+	return n
+}
+
 func (p *Plugin) flushAggregate(seriesKey string) {
 	p.aggMu.Lock()
 	b, ok := p.buckets[seriesKey]
@@ -410,9 +911,9 @@ func (p *Plugin) flushAggregate(seriesKey string) {
 	defer cancel()
 
 	first := b.events[0]
-	seriesName := first.Item.SeriesName
+	seriesName := strings.TrimSpace(first.Item.SeriesName)
 	if seriesName == "" {
-		seriesName = first.Item.Name
+		seriesName = strings.TrimSpace(first.Item.Name)
 	}
 	epMap := map[int][]int{}
 	for _, e := range b.events {
@@ -433,26 +934,17 @@ func (p *Plugin) flushAggregate(seriesKey string) {
 	for _, s := range seasons {
 		ranges = append(ranges, fmt.Sprintf("S%02d %s", s, formatEpisodeRange(epMap[s])))
 	}
-	epSummary := strings.Join(ranges, " / ")
+	epSummary := strings.Join(ranges, ", ")
 	if epSummary == "" {
 		epSummary = fmt.Sprintf("共 %d 集", len(b.events))
 	}
 
-	poster, rating, genres := p.enrichTMDB(ctx, first, "tv", seriesName)
-	title := fmt.Sprintf("📺 新剧入库：%s（%s）", seriesName, epSummary)
-	var lines []string
-	lines = append(lines, fmt.Sprintf("📅 更新集数：%s（共 %d 集）", epSummary, len(b.events)))
-	if rating > 0 {
-		lines = append(lines, fmt.Sprintf("⭐ TMDB 评分：%.1f", rating))
-	}
-	if len(genres) > 0 {
-		lines = append(lines, fmt.Sprintf("🏷️ 分类：%s", strings.Join(genres, " / ")))
-	}
-	if first.Server.Name != "" {
-		lines = append(lines, fmt.Sprintf("🖥️ 媒体服：%s", first.Server.Name))
-	}
-	text := strings.Join(lines, "\n")
-	p.sendAndRecord(ctx, "library.new(聚合)", title, text, poster, len(b.events))
+	meta := p.enrichMetadata(ctx, first, "tv", seriesName)
+	titleYear := formatTitleWithYear(meta.Title, meta.Year)
+	serverName := getServerNameCN(first.Server.Name)
+	title := fmt.Sprintf("%s 已入库 (含%d个文件) %s", titleYear, len(b.events), serverName)
+	text := p.buildFormattedBody(meta, epSummary, nil)
+	p.sendAndRecord(ctx, "library.new(聚合)", title, text, meta.ImageURL, meta.TMDBURL, len(b.events))
 }
 
 func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
@@ -470,139 +962,105 @@ func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
 	p.dedupe[dkey] = time.Now()
 	p.mu.Unlock()
 
+	serverName := getServerNameCN(ev.Server.Name)
 	switch {
 	case strings.Contains(evName, "webhooktest") || strings.Contains(evName, "notificationtest"):
-		p.sendAndRecord(ctx, evName, "🔔 Emby Webhook 测试通知", fmt.Sprintf("服务器：%s\n状态：链路正常", ev.Server.Name), "", 1)
+		lines := []string{
+			fmt.Sprintf("🖥️ 来自：%s", serverName),
+			fmt.Sprintf("⏰ 时间：%s", time.Now().Format("2006-01-02 15:04:05")),
+			"📡 状态：连接正常",
+		}
+		if strings.TrimSpace(ev.User.Name) != "" {
+			lines = append(lines, fmt.Sprintf("👤 用户：%s", strings.TrimSpace(ev.User.Name)))
+		}
+		p.sendAndRecord(ctx, evName, "🔔 媒体服务器通知测试", strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", 1)
 		return
 	case strings.Contains(evName, "authenticated"):
 		status := "登录成功"
 		if strings.Contains(evName, "failed") {
 			status = "登录失败"
 		}
-		txt := fmt.Sprintf("用户：%s\n客户端：%s (%s)\nIP：%s", ev.User.Name, ev.Session.Client, ev.Session.DeviceName, ev.Session.RemoteEnd)
-		p.sendAndRecord(ctx, evName, fmt.Sprintf("🔐 Emby %s：%s", status, ev.User.Name), txt, "", 1)
+		lines := []string{
+			fmt.Sprintf("👤 用户：%s", ev.User.Name),
+			fmt.Sprintf("⏰ 时间：%s", time.Now().Format("2006-01-02 15:04:05")),
+		}
+		if dev := strings.TrimSpace(ev.Session.Client + " " + ev.Session.DeviceName); dev != "" {
+			lines = append(lines, fmt.Sprintf("📱 设备：%s", dev))
+		}
+		if ev.Session.RemoteEnd != "" {
+			lines = append(lines, fmt.Sprintf("🌐 IP：%s", ev.Session.RemoteEnd))
+		}
+		lines = append(lines, fmt.Sprintf("🖥️ 服务器：%s", serverName))
+		p.sendAndRecord(ctx, evName, fmt.Sprintf("🔐 %s提醒", status), strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", 1)
 		return
 	}
 
 	mediaType := "movie"
-	displayTitle := ev.Item.Name
+	typeCN := "电影"
+	baseTitle := strings.TrimSpace(ev.Item.Name)
+	seasonEp := ""
+
 	if strings.EqualFold(ev.Item.Type, "Episode") {
 		mediaType = "tv"
-		if ev.Item.SeriesName != "" {
-			displayTitle = fmt.Sprintf("%s S%02dE%02d %s", ev.Item.SeriesName, ev.Item.ParentIndexNumber, ev.Item.IndexNumber, ev.Item.Name)
+		typeCN = "剧集"
+		if strings.TrimSpace(ev.Item.SeriesName) != "" {
+			baseTitle = strings.TrimSpace(ev.Item.SeriesName)
+		}
+		if ev.Item.ParentIndexNumber > 0 && ev.Item.IndexNumber > 0 {
+			seasonEp = fmt.Sprintf("S%02d E%02d", ev.Item.ParentIndexNumber, ev.Item.IndexNumber)
+			if epName := strings.TrimSpace(ev.Item.Name); epName != "" && epName != baseTitle {
+				seasonEp += " - " + epName
+			}
 		}
 	} else if strings.EqualFold(ev.Item.Type, "Series") || strings.EqualFold(ev.Item.Type, "Season") {
 		mediaType = "tv"
-	}
-
-	queryTitle := ev.Item.Name
-	if ev.Item.SeriesName != "" {
-		queryTitle = ev.Item.SeriesName
-	}
-	poster, rating, genres := p.enrichTMDB(ctx, ev, mediaType, queryTitle)
-
-	prefix := "🎬 媒体通知"
-	switch {
-	case evName == "library.new":
-		if mediaType == "tv" {
-			prefix = "📺 新剧入库"
-		} else {
-			prefix = "🎬 新片入库"
+		typeCN = "剧集"
+		if strings.TrimSpace(ev.Item.SeriesName) != "" {
+			baseTitle = strings.TrimSpace(ev.Item.SeriesName)
 		}
-	case strings.Contains(evName, "playback.start") || strings.Contains(evName, "media.play"):
-		prefix = "▶️ 开始播放"
-	case strings.Contains(evName, "playback.stop") || strings.Contains(evName, "media.stop"):
-		prefix = "⏹️ 停止播放"
-	case strings.Contains(evName, "item.rate") || strings.Contains(evName, "markplayed"):
-		prefix = "⭐ 评分/标记"
+		// Emby grouped notifications place "S01 E11-E13" on the first line of Description
+		if desc := strings.TrimSpace(ev.Description); desc != "" {
+			firstLine := strings.TrimSpace(strings.Split(desc, "\n")[0])
+			if reDescEpRange.MatchString(firstLine) {
+				seasonEp = firstLine
+			}
+		}
 	}
 
-	title := fmt.Sprintf("%s：%s", prefix, displayTitle)
-	var lines []string
-	if ev.User.Name != "" {
-		lines = append(lines, fmt.Sprintf("👤 用户：%s", ev.User.Name))
+	meta := p.enrichMetadata(ctx, ev, mediaType, baseTitle)
+	titleYear := formatTitleWithYear(meta.Title, meta.Year)
+	actionBase := webhookActionCN[evName]
+	if actionBase == "" {
+		actionBase = "通知"
 	}
-	if ev.Session.Client != "" {
-		lines = append(lines, fmt.Sprintf("📱 设备：%s / %s", ev.Session.Client, ev.Session.DeviceName))
+	title := fmt.Sprintf("%s %s%s %s", titleYear, typeCN, actionBase, serverName)
+
+	var extraEv *webhookEvent
+	if evName != "library.new" {
+		extraEv = ev
 	}
-	if ev.Item.ProductionYear > 0 {
-		lines = append(lines, fmt.Sprintf("📅 年份：%d", ev.Item.ProductionYear))
-	}
-	if rating > 0 {
-		lines = append(lines, fmt.Sprintf("⭐ 评分：%.1f", rating))
-	}
-	if len(genres) > 0 {
-		lines = append(lines, fmt.Sprintf("🏷️ 分类：%s", strings.Join(genres, " / ")))
-	}
-	if ov := strings.TrimSpace(ev.Item.Overview); ov != "" {
-		runes := []rune(ov)
-		if len(runes) > 120 {
-			ov = string(runes[:120]) + "..."
-		}
-		lines = append(lines, fmt.Sprintf("📝 简介：%s", ov))
-	}
-	p.sendAndRecord(ctx, evName, title, strings.Join(lines, "\n"), poster, 1)
+	text := p.buildFormattedBody(meta, seasonEp, extraEv)
+	p.sendAndRecord(ctx, evName, title, text, meta.ImageURL, meta.TMDBURL, 1)
 }
 
-func (p *Plugin) enrichTMDB(ctx context.Context, ev *webhookEvent, mediaType, queryTitle string) (poster string, rating float64, genres []string) {
-	rating = ev.Item.CommunityRating
-	genres = ev.Item.Genres
-	p.mu.RLock()
-	host := p.host
-	p.mu.RUnlock()
-	if host == nil {
-		return
-	}
-	tmdbID := 0
-	for k, v := range ev.Item.ProviderIds {
-		if strings.EqualFold(k, "tmdb") {
-			tmdbID, _ = strconv.Atoi(strings.TrimSpace(v))
-			break
-		}
-	}
-	if tmdbID > 0 {
-		if meta, err := host.GetTMDBMetadata(ctx, mediaType, tmdbID, "zh-CN"); err == nil && meta != nil && meta.TMDBID > 0 {
-			if meta.PosterPath != "" {
-				poster = meta.PosterPath
-			}
-			if meta.VoteAverage > 0 {
-				rating = meta.VoteAverage
-			}
-			return
-		}
-	}
-	if queryTitle != "" {
-		mt := "电影"
-		if mediaType == "tv" {
-			mt = "电视剧"
-		}
-		yr := ""
-		if ev.Item.ProductionYear > 0 {
-			yr = strconv.Itoa(ev.Item.ProductionYear)
-		}
-		if meta, err := host.MatchTMDBMetadata(ctx, pluginsdk.TMDBMatchRequest{Name: queryTitle, Year: yr, MediaType: mt}); err == nil && meta != nil && meta.TMDBID > 0 {
-			if meta.PosterPath != "" {
-				poster = meta.PosterPath
-			}
-			if meta.VoteAverage > 0 {
-				rating = meta.VoteAverage
-			}
-		}
-	}
-	return
-}
-
-func (p *Plugin) sendAndRecord(ctx context.Context, evName, title, text, image string, count int) {
+func (p *Plugin) sendAndRecord(ctx context.Context, evName, title, text, image, link string, count int) {
 	p.mu.RLock()
 	host := p.host
 	p.mu.RUnlock()
 	if host != nil {
-		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		req := pluginsdk.NotifyMessageRequest{
 			MType: "媒体服务器",
 			Title: title,
 			Text:  text,
 			Image: image,
-		})
+			Link:  link,
+		}
+		if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+			req.Buttons = [][]pluginsdk.NotifyButton{
+				{{Text: "🔗 TMDB 详情", URL: link}},
+			}
+		}
+		_, _ = host.SendMessage(ctx, req)
 	}
 	item := HistoryItem{
 		Time:   time.Now().Format("2006-01-02 15:04:05"),
