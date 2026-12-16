@@ -21,21 +21,26 @@ import (
 )
 
 const (
-	pluginVersion         = "1.1.2"
-	kvHistoryKey          = "history"
-	kvPendingTasksKey     = "pending_tasks"
-	maxHistory            = 200
-	maxNotifyOverviewLen  = 200
-	pendingTagPrefix      = "[待定]"
-	defaultTMDBAPIKey     = "db55323b8d3e4154498498a75642b381"
-	defaultTMDBDomain     = "api.themoviedb.org"
-	defaultMPAPIURL       = "http://127.0.0.1:13000"
+	pluginVersion              = "1.1.3"
+	kvHistoryKey               = "history"
+	kvPendingTasksKey          = "pending_tasks"
+	maxHistory                 = 200
+	maxNotifyOverviewLen       = 200
+	pendingTagPrefix           = "[待定]"
+	defaultTMDBAPIKey          = "db55323b8d3e4154498498a75642b381"
+	defaultTMDBDomain          = "api.themoviedb.org"
+	defaultMPAPIURL            = "http://127.0.0.1:13000"
+	defaultNewSubWatchInterval = 10
+	minNewSubWatchInterval     = 5
+	maxNewSubWatchInterval     = 60
+	tmdbRetryBackoff           = 10 * time.Minute
 )
 
 type Config struct {
 	Enabled                     bool   `json:"enabled"`
 	Notify                      bool   `json:"notify"`
 	MetaCheckInterval           int    `json:"meta_check_interval"`
+	NewSubWatchInterval         int    `json:"new_sub_watch_interval"`
 	AutoTVPending               bool   `json:"auto_tv_pending"`
 	AutoDownloadPending         bool   `json:"auto_download_pending"`
 	AutoTVPendingDays           int    `json:"auto_tv_pending_days"`
@@ -50,22 +55,25 @@ type Config struct {
 }
 
 type PendingTask struct {
-	SubscribeID      int64  `json:"subscribe_id"`
-	Name             string `json:"name"`
-	Season           int    `json:"season"`
-	TMDBID           int    `json:"tmdb_id"`
-	TVPending        bool   `json:"tv_pending"`
-	DownloadPending  bool   `json:"download_pending"`
+	SubscribeID      int64    `json:"subscribe_id"`
+	Name             string   `json:"name"`
+	Season           int      `json:"season"`
+	TMDBID           int      `json:"tmdb_id"`
+	TVPending        bool     `json:"tv_pending"`
+	DownloadPending  bool     `json:"download_pending"`
+	UnindexedPending bool     `json:"unindexed_pending,omitempty"`
+	TMDBFound        bool     `json:"tmdb_found,omitempty"`
 	ActiveHashes     []string `json:"active_hashes,omitempty"`
-	OrigTotalEpisode int    `json:"orig_total_episode"`
-	LockedTotal      int    `json:"locked_total"`
-	TMDBEpisodes     int    `json:"tmdb_episodes"`
-	AirDate          string `json:"air_date,omitempty"`
-	TMDBStatus       string `json:"tmdb_status,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	PendingSince     string `json:"pending_since,omitempty"`
-	LastChecked      string `json:"last_checked,omitempty"`
-	LastCheckedUnix  int64  `json:"last_checked_unix,omitempty"`
+	OrigTotalEpisode int      `json:"orig_total_episode"`
+	LockedTotal      int      `json:"locked_total"`
+	TMDBEpisodes     int      `json:"tmdb_episodes"`
+	AirDate          string   `json:"air_date,omitempty"`
+	TMDBStatus       string   `json:"tmdb_status,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	PendingSince     string   `json:"pending_since,omitempty"`
+	LastChecked      string   `json:"last_checked,omitempty"`
+	LastCheckedUnix  int64    `json:"last_checked_unix,omitempty"`
+	RetryAfterUnix   int64    `json:"retry_after_unix,omitempty"`
 }
 
 type HistoryItem struct {
@@ -155,16 +163,21 @@ type pendingChangeItem struct {
 }
 
 type Plugin struct {
-	mu           sync.RWMutex
-	runMu        sync.Mutex
-	host         *pluginsdk.HostClient
-	httpCli      *http.Client
-	cfg          Config
-	history      []HistoryItem
-	pendingTasks map[string]*PendingTask
-	lastRun      string
-	lastSummary  string
-	nowFunc      func() time.Time
+	mu            sync.RWMutex
+	runMu         sync.Mutex
+	watchMu       sync.Mutex
+	watchCancel   context.CancelFunc
+	watchDone     chan struct{}
+	watchWake     chan struct{}
+	fastCheckWake chan struct{}
+	host          *pluginsdk.HostClient
+	httpCli       *http.Client
+	cfg           Config
+	history       []HistoryItem
+	pendingTasks  map[string]*PendingTask
+	lastRun       string
+	lastSummary   string
+	nowFunc       func() time.Time
 }
 
 var (
@@ -183,6 +196,7 @@ func NewPlugin() *Plugin {
 			Enabled:                     false,
 			Notify:                      true,
 			MetaCheckInterval:           3,
+			NewSubWatchInterval:         defaultNewSubWatchInterval,
 			AutoTVPending:               true,
 			AutoDownloadPending:         true,
 			AutoTVPendingDays:           14,
@@ -192,8 +206,10 @@ func NewPlugin() *Plugin {
 			ConvertLegacyPState:         true,
 			MPAPIURL:                    defaultMPAPIURL,
 		},
-		pendingTasks: map[string]*PendingTask{},
-		nowFunc:      time.Now,
+		pendingTasks:  map[string]*PendingTask{},
+		watchWake:     make(chan struct{}, 1),
+		fastCheckWake: make(chan struct{}, 1),
+		nowFunc:       time.Now,
 	}
 }
 
@@ -261,6 +277,15 @@ func (p *Plugin) applyConfigMap(m map[string]any) {
 	if p.cfg.MetaCheckInterval > 24 {
 		p.cfg.MetaCheckInterval = 24
 	}
+	watchSec := asIntAllowZero(m, "new_sub_watch_interval", p.cfg.NewSubWatchInterval)
+	if watchSec < 0 {
+		watchSec = 0
+	} else if watchSec > 0 && watchSec < minNewSubWatchInterval {
+		watchSec = minNewSubWatchInterval
+	} else if watchSec > maxNewSubWatchInterval {
+		watchSec = maxNewSubWatchInterval
+	}
+	p.cfg.NewSubWatchInterval = watchSec
 	p.cfg.AutoTVPending = webui.AsBool(m, "auto_tv_pending", p.cfg.AutoTVPending)
 	p.cfg.AutoDownloadPending = webui.AsBool(m, "auto_download_pending", p.cfg.AutoDownloadPending)
 	p.cfg.AutoTVPendingDays = max(0, asIntAllowZero(m, "auto_tv_pending_days", p.cfg.AutoTVPendingDays))
@@ -289,6 +314,7 @@ func (p *Plugin) configMapLocked() map[string]any {
 		"enabled":                         p.cfg.Enabled,
 		"notify":                          p.cfg.Notify,
 		"meta_check_interval":             strconv.Itoa(p.cfg.MetaCheckInterval),
+		"new_sub_watch_interval":          p.cfg.NewSubWatchInterval,
 		"auto_tv_pending":                 p.cfg.AutoTVPending,
 		"auto_download_pending":           p.cfg.AutoDownloadPending,
 		"auto_tv_pending_days":            p.cfg.AutoTVPendingDays,
@@ -357,10 +383,233 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 		}
 	}
 	m := p.Manifest()
+	p.startWatcher()
 	return &pluginsdk.InitResponse{OK: true, Enabled: en, SidebarNav: m.SidebarNav, CronJobs: crons}, nil
 }
 
-func (p *Plugin) Stop(_ context.Context) error { return nil }
+func (p *Plugin) Stop(_ context.Context) error {
+	p.stopWatcher()
+	return nil
+}
+
+func (p *Plugin) startWatcher() {
+	p.watchMu.Lock()
+	if p.watchCancel != nil {
+		p.watchMu.Unlock()
+		p.triggerWatchWake()
+		return
+	}
+	if p.watchWake == nil {
+		p.watchWake = make(chan struct{}, 1)
+	}
+	if p.fastCheckWake == nil {
+		p.fastCheckWake = make(chan struct{}, 1)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	p.watchCancel = cancel
+	p.watchDone = done
+	p.watchMu.Unlock()
+
+	go func() {
+		defer close(done)
+		p.runWatchLoop(ctx)
+	}()
+}
+
+func (p *Plugin) stopWatcher() {
+	p.watchMu.Lock()
+	cancel := p.watchCancel
+	done := p.watchDone
+	p.watchCancel = nil
+	p.watchDone = nil
+	p.watchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func (p *Plugin) triggerWatchWake() {
+	if p.watchWake == nil {
+		return
+	}
+	select {
+	case p.watchWake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Plugin) triggerFastCheck() {
+	if p.fastCheckWake == nil {
+		return
+	}
+	select {
+	case p.fastCheckWake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Plugin) currentWatchDuration() time.Duration {
+	p.mu.RLock()
+	enabled := p.cfg.Enabled
+	sec := p.cfg.NewSubWatchInterval
+	active := p.cfg.AutoTVPending || p.cfg.AutoDownloadPending
+	p.mu.RUnlock()
+	if !enabled || !active || sec <= 0 {
+		return 0
+	}
+	if sec < minNewSubWatchInterval {
+		sec = minNewSubWatchInterval
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (p *Plugin) runWatchLoop(ctx context.Context) {
+	// 启动后稍等 3 秒待宿主就绪再执行首次极速扫描
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		if d > 0 {
+			timer.Reset(d)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if d := p.currentWatchDuration(); d > 0 {
+				tickCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				p.watchNewSubscribes(tickCtx)
+				cancel()
+				resetTimer(p.currentWatchDuration())
+			}
+		case <-p.watchWake:
+			if d := p.currentWatchDuration(); d > 0 {
+				tickCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				p.watchNewSubscribes(tickCtx)
+				cancel()
+				resetTimer(p.currentWatchDuration())
+			} else {
+				resetTimer(0)
+			}
+		case <-p.fastCheckWake:
+			p.mu.RLock()
+			enabled := p.cfg.Enabled
+			p.mu.RUnlock()
+			if enabled {
+				fcCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				_, _ = p.runCheckForIDs(fcCtx, false, nil)
+				cancel()
+			}
+			if d := p.currentWatchDuration(); d > 0 {
+				resetTimer(d)
+			}
+		}
+	}
+}
+
+func (p *Plugin) watchNewSubscribes(ctx context.Context) {
+	p.mu.RLock()
+	cfg := p.cfg
+	host := p.host
+	p.mu.RUnlock()
+	if !cfg.Enabled || host == nil || (!cfg.AutoTVPending && !cfg.AutoDownloadPending) {
+		return
+	}
+	subs, err := p.listActiveSubscribesFast(ctx, host, cfg)
+	if err != nil || len(subs) == 0 {
+		return
+	}
+	candidates := p.findNewWatchCandidateIDs(subs, cfg, p.now())
+	if len(candidates) == 0 {
+		return
+	}
+	_, _ = p.runCheckForIDs(ctx, false, candidates)
+}
+
+func (p *Plugin) listActiveSubscribesFast(ctx context.Context, host *pluginsdk.HostClient, cfg Config) ([]pluginsdk.SubscribeItem, error) {
+	if host != nil {
+		if items, err := host.ListSubscribes(ctx, ""); err == nil {
+			return items, nil
+		}
+	}
+	return p.listAllSubscribes(ctx, host, cfg)
+}
+
+func subTotalEpisode(s pluginsdk.SubscribeItem) int {
+	if s.TotalEpisode == nil {
+		return 0
+	}
+	return *s.TotalEpisode
+}
+
+func isTaskTMDBKnown(t *PendingTask) bool {
+	if t == nil {
+		return false
+	}
+	return t.TMDBFound || strings.TrimSpace(t.TMDBStatus) != "" || t.TMDBEpisodes > 0
+}
+
+// findNewWatchCandidateIDs 以纯内存方式从当前活跃订阅列表中挑出需要立即评估的新剧集订阅。
+// 正常稳定态下返回空集合，避免高频监听产生任何额外 API/TMDB 开销。
+func (p *Plugin) findNewWatchCandidateIDs(subs []pluginsdk.SubscribeItem, cfg Config, now time.Time) map[int64]bool {
+	var candidates map[int64]bool
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	nowUnix := now.Unix()
+	for _, s := range subs {
+		if !isTVType(s.Type) || s.BestVersion {
+			continue
+		}
+		state := strings.ToUpper(strings.TrimSpace(s.State))
+		if state != "N" && state != "R" {
+			continue
+		}
+		key := strconv.FormatInt(s.ID, 10)
+		task := p.pendingTasks[key]
+
+		needEval := false
+		switch {
+		case task == nil:
+			// 全新添加的剧集订阅，尚未被插件评估过
+			needEval = true
+		case task.LastCheckedUnix == 0:
+			// 仅由下载事件建壳，尚未完成 TMDB 评估
+			needEval = true
+		case !task.TVPending && !task.DownloadPending && !task.UnindexedPending && !isTaskTMDBKnown(task):
+			// 上次未查到 TMDB 且尚未保护：低集数(≤1)未收录剧集立即补保，或非低集数在短退避到期后重试
+			if cfg.AutoTVPending && (cfg.AutoTVPendingEpisodes > 0 || cfg.AutoTVPendingDays > 0) && subTotalEpisode(s) <= 1 && !hasPendingNoteTag(s.UserNote) {
+				needEval = true
+			} else if task.RetryAfterUnix > 0 && nowUnix >= task.RetryAfterUnix {
+				needEval = true
+			}
+		}
+
+		if needEval {
+			if candidates == nil {
+				candidates = make(map[int64]bool, 4)
+			}
+			candidates[s.ID] = true
+		}
+	}
+	return candidates
+}
 
 func (p *Plugin) RuntimeStatus(_ context.Context) (bool, []pluginsdk.SidebarNavItem, []pluginsdk.CronJobSpec) {
 	p.mu.RLock()
@@ -382,7 +631,7 @@ func (p *Plugin) OnEvent(ctx context.Context, ev pluginsdk.PluginEvent) error {
 	}
 	switch ev.Type {
 	case pluginsdk.EventDownloadAdded:
-		if !cfg.AutoDownloadPending {
+		if !cfg.AutoDownloadPending && !cfg.AutoTVPending {
 			return nil
 		}
 		subID := toInt64(ev.Payload["subscribe_id"])
@@ -394,8 +643,16 @@ func (p *Plugin) OnEvent(ctx context.Context, ev pluginsdk.PluginEvent) error {
 			go func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 				defer cancel()
-				_ = p.handleDownloadAdded(bgCtx, subID, hash)
+				if cfg.AutoDownloadPending {
+					_ = p.handleDownloadAdded(bgCtx, subID, hash)
+				}
+				if cfg.AutoTVPending {
+					_, _ = p.runCheck(bgCtx, false, subID)
+				}
 			}()
+		} else {
+			// MP-Go 宿主 download.added 载荷未携带 subscribe_id 时，立即触发一次防抖快检
+			p.triggerFastCheck()
 		}
 	case pluginsdk.EventSubscribeMatched:
 		subID := toInt64(ev.Payload["subscribe_id"])
@@ -405,14 +662,12 @@ func (p *Plugin) OnEvent(ctx context.Context, ev pluginsdk.PluginEvent) error {
 				defer cancel()
 				_, _ = p.runCheck(bgCtx, false, subID)
 			}()
+		} else if cfg.AutoTVPending {
+			p.triggerWatchWake()
 		}
 	case pluginsdk.EventTransferComplete:
 		if cfg.AutoDownloadPending {
-			go func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				defer cancel()
-				_, _ = p.runCheck(bgCtx, false, 0)
-			}()
+			p.triggerFastCheck()
 		}
 	}
 	return nil
@@ -482,6 +737,7 @@ func (p *Plugin) saveConfig(ctx context.Context, body map[string]any) error {
 	cfgMap := p.configMapLocked()
 	host := p.host
 	p.mu.Unlock()
+	p.triggerWatchWake()
 	if host != nil {
 		return host.ConfigSave(ctx, cfgMap)
 	}
@@ -555,7 +811,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 	lastSummary := p.lastSummary
 	pendingList := make([]*PendingTask, 0, len(p.pendingTasks))
 	for _, t := range p.pendingTasks {
-		if t != nil && (t.TVPending || t.DownloadPending) {
+		if t != nil && (t.TVPending || t.DownloadPending || t.UnindexedPending) {
 			cp := *t
 			pendingList = append(pendingList, &cp)
 		}
@@ -569,14 +825,21 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 	pendingRows := make([]map[string]any, 0, len(pendingList))
 	for _, t := range pendingList {
 		kind := "剧集待定"
-		if t.TVPending && t.DownloadPending {
+		switch {
+		case t.UnindexedPending && t.DownloadPending:
+			kind = "未收录+下载待定"
+		case t.UnindexedPending:
+			kind = "未收录待定"
+		case t.TVPending && t.DownloadPending:
 			kind = "剧集+下载待定"
-		} else if t.DownloadPending {
+		case t.DownloadPending:
 			kind = "下载中待定"
 		}
 		tmdbEpStr := "-"
 		if t.TMDBEpisodes > 0 {
 			tmdbEpStr = strconv.Itoa(t.TMDBEpisodes)
+		} else if t.UnindexedPending {
+			tmdbEpStr = "未收录"
 		}
 		pendingRows = append(pendingRows, map[string]any{
 			"sub_id":        t.SubscribeID,
@@ -599,7 +862,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		})
 	}
 
-	notice := "【MP-Go 适配机制】因 MoviePilot-Neo-Go 核心会跳过 P 状态订阅的 RSS 与定时补搜，本插件采用「保持订阅中(R) + 锁定待定总集数(如99集) + 备注 [待定]」方案：既保证新剧持续自动追更，又彻底防止因 TMDB 集数不全被提前完结；一旦 TMDB 完结/出现大结局(finale)或不再满足待定条件，将自动恢复真实集数并清除 [待定] 标记。"
+	notice := "【MP-Go 适配机制】因 MoviePilot-Neo-Go 核心会跳过 P 状态订阅的 RSS 与定时补搜，本插件采用「极速新订阅监听（默认10秒）+ 保持运行态(N/R) + 锁定待定总集数(如99集) + 备注 [待定]」方案：新剧刚添加订阅即抢在 60 秒首搜冷静期前完成 TMDB 评估与锁集（含 TMDB 暂未收录低集数兜底保护），彻底避免仅 1 集的新剧在首搜下载后直接完结；待 TMDB 收录并完结或出现大结局(finale)后自动恢复真实集数并清除 [待定] 标记。"
 	if lastSummary != "" {
 		notice += "\n最近巡检结果：" + lastSummary
 	}
@@ -634,10 +897,15 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		},
 	}
 
+	watchLabel := "已关闭"
+	if cfg.NewSubWatchInterval > 0 {
+		watchLabel = fmt.Sprintf("%ds 即时监听", cfg.NewSubWatchInterval)
+	}
+
 	return webui.PanelState{
 		PluginID: "SubscribeAssistantMod",
 		Title:    "订阅助手魔改版",
-		Subtitle: "新剧未完结/低集数自动待定锁集防提前完结（保持运行态正常追更），完结自动还原真实集数",
+		Subtitle: "新剧添加即秒级评估锁集防首搜完结（含 TMDB 未收录兜底），保持运行态正常追更，完结自动还原真实集数",
 		Version:  pluginVersion,
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
@@ -658,13 +926,14 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		ExtraTabs: []pluginsdk.UITab{pendingTab},
 		KPIs: []webui.KPI{
 			{Label: "当前待定保护数", Value: len(pendingRows)},
-			{Label: "待定规则", Value: fmt.Sprintf("≤%d集 / %d天 → %d集", cfg.AutoTVPendingEpisodes, cfg.AutoTVPendingDays, cfg.AutoUpdateTVPendingEpisodes)},
+			{Label: "待定规则", Value: fmt.Sprintf("≤%d集 / %d天 → %d集 · %s", cfg.AutoTVPendingEpisodes, cfg.AutoTVPendingDays, cfg.AutoUpdateTVPendingEpisodes, watchLabel)},
 			{Label: "最近巡检", Value: nonEmptyOr(lastRun, "尚未执行")},
 		},
 		Fields: []webui.FieldSpec{
-			{Key: "enabled", Label: "启用插件", Type: "boolean", Default: false, Hint: "总开关，启用后自动按计划巡检并在命中/下载时守护剧集订阅"},
+			{Key: "enabled", Label: "启用插件", Type: "boolean", Default: false, Hint: "总开关，启用后自动按计划巡检并实时守护新加入的剧集订阅"},
 			{Key: "notify", Label: "状态变更发送通知", Type: "boolean", Default: true, Hint: "当订阅进入待定保护或解除待定还原真实集数时发送系统通知"},
-			{Key: "auto_tv_pending", Label: "自动待定剧集订阅", Type: "boolean", Default: true, Hint: "对 TMDB 未完结且满足待定天数/集数条件的剧集自动锁高总集数防提前完结"},
+			{Key: "new_sub_watch_interval", Label: "新订阅极速监听间隔（秒）", Type: "number", Default: defaultNewSubWatchInterval, Hint: "每隔多少秒经本机轻量检测新加入的剧集订阅（5~60 秒，默认 10 秒），抢在 MP-Go 60 秒首搜冷静期前锁高总集数；填 0 关闭"},
+			{Key: "auto_tv_pending", Label: "自动待定剧集订阅", Type: "boolean", Default: true, Hint: "对 TMDB 未完结且满足待定天数/集数条件（或 TMDB 暂未收录且总集数 ≤ 1）的剧集自动锁高总集数防提前完结"},
 			{Key: "auto_download_pending", Label: "自动待定下载中订阅", Type: "boolean", Default: true, Hint: "下载器中存在该剧集未完成种子期间保持待定保护，下载完成后自动复核"},
 			{Key: "auto_tv_pending_days", Label: "剧集待定天数", Type: "number", Default: 14, Hint: "当前日期 < 该季首播日期 + N 天，则视为待定（填 0 表示不按天数判断）"},
 			{Key: "auto_tv_pending_episodes", Label: "剧集待定集数", Type: "number", Default: 41, Hint: "TMDB 该季总集数 ≤ N 且未完结，则视为待定（填 0 表示不按集数判断）"},
@@ -761,6 +1030,24 @@ func (p *Plugin) handleDownloadAdded(ctx context.Context, subID int64, hash stri
 }
 
 func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (string, error) {
+	var onlyIDs map[int64]bool
+	if onlySubID > 0 {
+		onlyIDs = map[int64]bool{onlySubID: true}
+	}
+	return p.runCheckForIDs(ctx, forceAll, onlyIDs)
+}
+
+func shouldProtectUnindexedTV(detail *mpSubscribeDetail, eval tvPendingEval, cfg Config) bool {
+	if detail == nil || !cfg.AutoTVPending || eval.TMDBFound {
+		return false
+	}
+	if cfg.AutoTVPendingEpisodes <= 0 && cfg.AutoTVPendingDays <= 0 {
+		return false
+	}
+	return detail.TotalEpisode <= 1
+}
+
+func (p *Plugin) runCheckForIDs(ctx context.Context, forceAll bool, onlySubIDs map[int64]bool) (string, error) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
 
@@ -775,20 +1062,31 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 		return "剧集待定与下载待定开关均未开启，已跳过", nil
 	}
 
-	subs, err := p.listAllSubscribes(ctx, host, cfg)
-	if err != nil {
-		return "", fmt.Errorf("获取订阅列表失败: %w", err)
-	}
-
-	// Build active downloading snapshot for AutoDownloadPending
-	activeHashes, activeNames := p.collectActiveDownloads(ctx, host, cfg.AutoDownloadPending)
-
-	// Track existing subscribe IDs so we can prune deleted/completed subscriptions from KV
-	existingSubIDs := make(map[string]bool, len(subs))
-	for _, s := range subs {
-		existingSubIDs[strconv.FormatInt(s.ID, 10)] = true
-	}
-	if onlySubID == 0 {
+	targeted := len(onlySubIDs) > 0
+	var subs []pluginsdk.SubscribeItem
+	if targeted {
+		ids := make([]int64, 0, len(onlySubIDs))
+		for id := range onlySubIDs {
+			if id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		subs = make([]pluginsdk.SubscribeItem, 0, len(ids))
+		for _, id := range ids {
+			subs = append(subs, pluginsdk.SubscribeItem{ID: id})
+		}
+	} else {
+		var err error
+		subs, err = p.listAllSubscribes(ctx, host, cfg)
+		if err != nil {
+			return "", fmt.Errorf("获取订阅列表失败: %w", err)
+		}
+		// Track existing subscribe IDs so we can prune deleted/completed subscriptions from KV
+		existingSubIDs := make(map[string]bool, len(subs))
+		for _, s := range subs {
+			existingSubIDs[strconv.FormatInt(s.ID, 10)] = true
+		}
 		p.mu.Lock()
 		for k := range p.pendingTasks {
 			if !existingSubIDs[k] {
@@ -797,6 +1095,9 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 		}
 		p.mu.Unlock()
 	}
+
+	// Build active downloading snapshot for AutoDownloadPending
+	activeHashes, activeNames := p.collectActiveDownloads(ctx, host, cfg.AutoDownloadPending)
 
 	now := p.now()
 	recheckTTL := time.Duration(max(1, cfg.MetaCheckInterval)) * time.Hour
@@ -810,18 +1111,17 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	var changes []pendingChangeItem
 
 	for _, s := range subs {
-		if onlySubID > 0 && s.ID != onlySubID {
-			continue
-		}
-		if !isTVType(s.Type) || s.BestVersion {
-			continue
-		}
-		state := strings.ToUpper(strings.TrimSpace(s.State))
-		if state != "N" && state != "R" && state != "P" {
-			continue
-		}
-		if state == "P" && !cfg.ConvertLegacyPState {
-			continue
+		if !targeted {
+			if !isTVType(s.Type) || s.BestVersion {
+				continue
+			}
+			state := strings.ToUpper(strings.TrimSpace(s.State))
+			if state != "N" && state != "R" && state != "P" {
+				continue
+			}
+			if state == "P" && !cfg.ConvertLegacyPState {
+				continue
+			}
 		}
 
 		key := strconv.FormatInt(s.ID, 10)
@@ -835,13 +1135,18 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 		p.mu.RUnlock()
 
 		// In fast-check mode (forceAll=false), skip already-evaluated R subscriptions within recheckTTL
-		// unless it's legacy P state, newly added, or has download_pending transitions.
-		hasActiveDL := cfg.AutoDownloadPending && p.isSubDownloading(s, &taskCopy, activeHashes, activeNames)
-		dlChanged := hasTask && (taskCopy.DownloadPending != hasActiveDL)
-		if !forceAll && onlySubID == 0 && state != "P" && hasTask && !dlChanged && taskCopy.LastCheckedUnix > 0 {
-			if now.Sub(time.Unix(taskCopy.LastCheckedUnix, 0)) < recheckTTL {
-				skippedCached++
-				continue
+		// unless it's legacy P state, newly added, download_pending changed, or TMDB retry backoff elapsed.
+		if !forceAll && !targeted {
+			state := strings.ToUpper(strings.TrimSpace(s.State))
+			hasActiveDL := cfg.AutoDownloadPending && p.isSubDownloading(s, &taskCopy, activeHashes, activeNames)
+			dlChanged := hasTask && (taskCopy.DownloadPending != hasActiveDL)
+			needRetryUnfound := hasTask && !taskCopy.TVPending && !taskCopy.UnindexedPending && !isTaskTMDBKnown(&taskCopy) &&
+				(taskCopy.RetryAfterUnix == 0 || now.Unix() >= taskCopy.RetryAfterUnix)
+			if state != "P" && hasTask && !dlChanged && !needRetryUnfound && taskCopy.LastCheckedUnix > 0 {
+				if now.Sub(time.Unix(taskCopy.LastCheckedUnix, 0)) < recheckTTL {
+					skippedCached++
+					continue
+				}
 			}
 		}
 
@@ -851,8 +1156,18 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 			errCount++
 			continue
 		}
-		if detail.BestVersion {
+		if !isTVType(detail.Type) || detail.BestVersion {
 			continue
+		}
+		detailState := strings.ToUpper(strings.TrimSpace(detail.State))
+		if detailState != "N" && detailState != "R" && detailState != "P" {
+			continue
+		}
+		if detailState == "P" && !cfg.ConvertLegacyPState {
+			continue
+		}
+		if s.Name == "" {
+			s.Name = detail.Name
 		}
 		season := detail.Season
 		if season <= 0 {
@@ -866,10 +1181,19 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 			sn := season
 			if matched, merr := host.MatchTMDBMetadata(ctx, pluginsdk.TMDBMatchRequest{
 				Name:      detail.Name,
+				Year:      extractYear(detail.Year),
 				MediaType: "tv",
 				Season:    &sn,
 			}); merr == nil && matched != nil && matched.TMDBID > 0 {
 				tmdbID = matched.TMDBID
+			} else if extractYear(detail.Year) != "" {
+				if matched2, merr2 := host.MatchTMDBMetadata(ctx, pluginsdk.TMDBMatchRequest{
+					Name:      detail.Name,
+					MediaType: "tv",
+					Season:    &sn,
+				}); merr2 == nil && matched2 != nil && matched2.TMDBID > 0 {
+					tmdbID = matched2.TMDBID
+				}
 			}
 		}
 
@@ -881,21 +1205,39 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 		// Re-check active download status
 		dlPending := cfg.AutoDownloadPending && p.isSubDownloading(s, &taskCopy, activeHashes, activeNames)
 		tvPending := cfg.AutoTVPending && eval.TVPending
-		shouldPending := tvPending || dlPending
+		unindexedPending := false
 
 		wasLegacyP := strings.EqualFold(strings.TrimSpace(detail.State), "P")
-		wasManagedPending := (hasTask && (taskCopy.TVPending || taskCopy.DownloadPending)) ||
+		wasManagedPending := (hasTask && (taskCopy.TVPending || taskCopy.DownloadPending || taskCopy.UnindexedPending)) ||
 			wasLegacyP ||
 			hasPendingNoteTag(detail.UserNote) ||
 			(isManualTotalEpisode(detail.Note) && cfg.AutoUpdateTVPendingEpisodes > 0 && detail.TotalEpisode == cfg.AutoUpdateTVPendingEpisodes)
 
-		// If TMDB failed to fetch (network blip), do NOT prematurely release an already-protected sub
-		if !eval.TMDBFound && wasManagedPending && cfg.AutoTVPending {
-			shouldPending = true
-			if eval.Reason == "" {
-				eval.Reason = "TMDB 暂不可达，维持现有待定保护"
+		// TMDB 未收录或暂不可达时的保护策略：
+		// 1. 已处于待定保护的订阅不提前释放；
+		// 2. 新剧集总集数 ≤ 1（含空/0）且 TMDB 暂未收录/不可达时，先锁高保护防首搜下载直接完结。
+		if !eval.TMDBFound && cfg.AutoTVPending {
+			if wasManagedPending {
+				tvPending = true
+				unindexedPending = (hasTask && taskCopy.UnindexedPending) || tmdbID <= 0
+				if eval.Reason == "" {
+					if unindexedPending {
+						eval.Reason = "TMDB 暂未收录，维持现有待定保护"
+					} else {
+						eval.Reason = "TMDB 暂不可达，维持现有待定保护"
+					}
+				}
+			} else if shouldProtectUnindexedTV(detail, eval, cfg) {
+				tvPending = true
+				unindexedPending = true
+				if tmdbID <= 0 {
+					eval.Reason = fmt.Sprintf("TMDB 暂未收录且总集数为 %d，先锁高保护防提前完结", detail.TotalEpisode)
+				} else {
+					eval.Reason = fmt.Sprintf("TMDB 暂不可达且总集数为 %d，先锁高保护防提前完结", detail.TotalEpisode)
+				}
 			}
 		}
+		shouldPending := tvPending || dlPending
 
 		// Preserve active hashes that are still downloading
 		var stillHashes []string
@@ -905,7 +1247,7 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 			}
 		}
 
-		reasonText := buildPendingReason(eval, dlPending)
+		reasonText := buildPendingReason(eval, tvPending, dlPending)
 		nowStr := now.Format("2006-01-02 15:04:05")
 
 		if shouldPending {
@@ -929,7 +1271,7 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				origTotal = eval.EpisodeCount
 			}
 			since := nowStr
-			if hasTask && taskCopy.PendingSince != "" && (taskCopy.TVPending || taskCopy.DownloadPending) {
+			if hasTask && taskCopy.PendingSince != "" && (taskCopy.TVPending || taskCopy.DownloadPending || taskCopy.UnindexedPending) {
 				since = taskCopy.PendingSince
 			}
 
@@ -940,6 +1282,8 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				TMDBID:           tmdbID,
 				TVPending:        tvPending,
 				DownloadPending:  dlPending,
+				UnindexedPending: unindexedPending,
+				TMDBFound:        eval.TMDBFound,
 				ActiveHashes:     stillHashes,
 				OrigTotalEpisode: origTotal,
 				LockedTotal:      targetTotal,
@@ -965,8 +1309,12 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				} else {
 					enteredCount++
 				}
-				detailMsg := fmt.Sprintf("%s；总集数 %d→%d（状态 %s→%s）",
-					reasonText, detail.TotalEpisode, targetTotal, detail.State, targetStateForPending(detail.State, cfg.ConvertLegacyPState))
+				epFrom := strconv.Itoa(detail.TotalEpisode)
+				if detail.TotalEpisode <= 0 {
+					epFrom = "未定"
+				}
+				detailMsg := fmt.Sprintf("%s；总集数 %s→%d（状态 %s→%s）",
+					reasonText, epFrom, targetTotal, detail.State, targetStateForPending(detail.State, cfg.ConvertLegacyPState))
 				p.record(ctx, HistoryItem{
 					Time:   nowStr,
 					Title:  formatSubLabel(detail.Name, season),
@@ -981,8 +1329,8 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 					Icon:          icon,
 					Action:        action,
 					TableAction:   fmt.Sprintf("🛡️ %s", action),
-					EpisodeChange: fmt.Sprintf("%d → %d", detail.TotalEpisode, targetTotal),
-					TableEpisode:  fmt.Sprintf("%d → **%d**", detail.TotalEpisode, targetTotal),
+					EpisodeChange: fmt.Sprintf("%s → %d", epFrom, targetTotal),
+					TableEpisode:  fmt.Sprintf("%s → **%d**", epFrom, targetTotal),
 					Reason:        reasonText,
 					Overview:      firstNonEmpty(detail.Description, eval.Overview),
 					Backdrop:      firstNonEmpty(detail.Backdrop, eval.BackdropPath),
@@ -1048,7 +1396,12 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				}
 			}
 
-			// Record non-pending checked timestamp so fast-check won't re-hit TMDB every 10m
+			// Record non-pending checked timestamp; if TMDB lookup failed, schedule a short backoff retry
+			// instead of waiting the full MetaCheckInterval (3h).
+			var retryAfter int64
+			if cfg.AutoTVPending && !eval.TMDBFound {
+				retryAfter = now.Add(tmdbRetryBackoff).Unix()
+			}
 			p.mu.Lock()
 			p.pendingTasks[key] = &PendingTask{
 				SubscribeID:      detail.ID,
@@ -1057,6 +1410,8 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				TMDBID:           tmdbID,
 				TVPending:        false,
 				DownloadPending:  false,
+				UnindexedPending: false,
+				TMDBFound:        eval.TMDBFound,
 				OrigTotalEpisode: eval.EpisodeCount,
 				TMDBEpisodes:     eval.EpisodeCount,
 				AirDate:          eval.AirDate,
@@ -1064,12 +1419,13 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 				Reason:           eval.Reason,
 				LastChecked:      nowStr,
 				LastCheckedUnix:  now.Unix(),
+				RetryAfterUnix:   retryAfter,
 			}
 			p.mu.Unlock()
 		}
 
 		// Gentle pacing between live TMDB calls
-		if forceAll && checked%8 == 0 {
+		if (forceAll || checked > 8) && checked%8 == 0 {
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -1083,17 +1439,25 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	activePendingCount := 0
 	p.mu.Lock()
 	for _, t := range p.pendingTasks {
-		if t != nil && (t.TVPending || t.DownloadPending) {
+		if t != nil && (t.TVPending || t.DownloadPending || t.UnindexedPending) {
 			activePendingCount++
 		}
 	}
-	p.lastRun = now.Format("2006-01-02 15:04:05")
-	summary := fmt.Sprintf("检查 %d 部剧集（缓存跳过 %d）：新增待定 %d，旧P转R修复 %d，解除待定 %d，当前待定保护共 %d 部",
-		checked, skippedCached, enteredCount, legacyFixedCount, releasedCount, activePendingCount)
+	var summary string
+	if targeted {
+		summary = fmt.Sprintf("即时检测 %d 部新剧：新增待定 %d，解除待定 %d，当前待定保护共 %d 部",
+			checked, enteredCount, releasedCount, activePendingCount)
+	} else {
+		summary = fmt.Sprintf("检查 %d 部剧集（缓存跳过 %d）：新增待定 %d，旧P转R修复 %d，解除待定 %d，当前待定保护共 %d 部",
+			checked, skippedCached, enteredCount, legacyFixedCount, releasedCount, activePendingCount)
+	}
 	if errCount > 0 {
 		summary += fmt.Sprintf("，异常 %d", errCount)
 	}
-	p.lastSummary = summary
+	if !targeted || len(changes) > 0 || p.lastRun == "" {
+		p.lastRun = now.Format("2006-01-02 15:04:05")
+		p.lastSummary = summary
+	}
 	p.mu.Unlock()
 
 	if cfg.Notify && len(changes) > 0 {
@@ -1149,7 +1513,7 @@ func (p *Plugin) resetAllPending(ctx context.Context) (string, error) {
 		if derr != nil || detail == nil {
 			continue
 		}
-		isManaged := (task != nil && (task.TVPending || task.DownloadPending)) ||
+		isManaged := (task != nil && (task.TVPending || task.DownloadPending || task.UnindexedPending)) ||
 			strings.EqualFold(detail.State, "P") ||
 			hasPendingNoteTag(detail.UserNote) ||
 			(isManualTotalEpisode(detail.Note) && cfg.AutoUpdateTVPendingEpisodes > 0 && detail.TotalEpisode == cfg.AutoUpdateTVPendingEpisodes)
@@ -1800,9 +2164,9 @@ func isManualTotalEpisode(note map[string]any) bool {
 	return webui.AsBool(note, "manual_total_episode", false)
 }
 
-func buildPendingReason(eval tvPendingEval, dlPending bool) string {
+func buildPendingReason(eval tvPendingEval, tvPending, dlPending bool) string {
 	var parts []string
-	if eval.TVPending && eval.Reason != "" {
+	if (eval.TVPending || tvPending) && eval.Reason != "" {
 		parts = append(parts, eval.Reason)
 	}
 	if dlPending {
