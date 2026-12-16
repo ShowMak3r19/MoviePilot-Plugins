@@ -3,7 +3,7 @@ runtime: binary
 id: SiteRefresh
 storage_namespace: SiteRefresh
 name: 站点自动更新
-version: 1.0.0
+version: 1.0.1
 min_core_version: "1.0.0"
 description: 定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie & UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of thsrite)
@@ -40,5 +40,5 @@ sidebar_nav:
     order: 52
 ui:
   mode: hybrid
-  iframe_entry: ui/index.html
+  esm_entry: ui/panel.html
   mount_protocol: iframe

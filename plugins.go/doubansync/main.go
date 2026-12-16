@@ -83,7 +83,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "DoubanSync",
 		StorageNamespace: "DoubanSync",
 		Name:             "豆瓣想看",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "doubansync",
 	}
 }
@@ -271,7 +271,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "DoubanSync",
 		Title:    "豆瓣想看",
 		Subtitle: "同步豆瓣用户想看 RSS 数据，经 TMDB 识别与媒体库查重后自动添加订阅",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

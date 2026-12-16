@@ -92,7 +92,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "AutoSignIn",
 		StorageNamespace: "AutoSignIn",
 		Name:             "站点自动签到",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "autosignin",
 	}
 }
@@ -289,7 +289,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "AutoSignIn",
 		Title:    "站点自动签到",
 		Subtitle: "自动从本地 CookieCloud 拉取最新 Cookie 执行多站点签到与登录保活",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

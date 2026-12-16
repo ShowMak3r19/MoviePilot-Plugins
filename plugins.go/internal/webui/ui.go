@@ -114,7 +114,7 @@ function notifyResize() {
   window.parent.postMessage({ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height: h }, '*');
 }
 function showToast(msg, isErr) {
-  callBridge('toast', { level: isErr ? 'error' : 'success', message: msg }).catch(() => {});
+  callBridge('toast', { level: isErr ? 'error' : 'success', title: msg }).catch(() => {});
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.style.borderColor = isErr ? 'var(--err)' : 'var(--accent)';

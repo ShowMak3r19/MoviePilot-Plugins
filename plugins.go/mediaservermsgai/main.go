@@ -133,7 +133,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "MediaServerMsgAI",
 		StorageNamespace: "mediaservermsgai",
 		Name:             "媒体库服务器通知AI版",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "mediaservermsgai",
 	}
 }
@@ -316,7 +316,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "MediaServerMsgAI",
 		Title:    "媒体库服务器通知AI版",
 		Subtitle: "接收 Emby Webhook，融合 TMDB 元数据与剧集聚合推送清爽版消息通知",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
 		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>\n事件可勾选：library.new, playback.start, playback.stop, user.authenticated 等",

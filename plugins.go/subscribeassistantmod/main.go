@@ -83,7 +83,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SubscribeAssistantMod",
 		StorageNamespace: "SubscribeAssistantMod",
 		Name:             "订阅助手魔改版",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "subscribeassistantmod",
 	}
 }
@@ -296,7 +296,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "SubscribeAssistantMod",
 		Title:    "订阅助手魔改版",
 		Subtitle: "巡检订阅开播状态与在途下载，自动切换待定暂停与恢复（核心原生负责洗版替旧）",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

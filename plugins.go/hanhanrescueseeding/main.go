@@ -105,7 +105,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "HanHanRescueSeeding",
 		StorageNamespace: "HanHanRescueSeeding",
 		Name:             "憨憨保种区",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "hanhanrescueseeding",
 	}
 }
@@ -334,7 +334,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "HanHanRescueSeeding",
 		Title:    "憨憨保种区",
 		Subtitle: "自动扫描憨憨保种区低做种种子并推送至下载器保种",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

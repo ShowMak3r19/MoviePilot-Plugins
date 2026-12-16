@@ -90,7 +90,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "GroupChatZone",
 		StorageNamespace: "GroupChatZone",
 		Name:             "群聊区",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "groupchatzone",
 	}
 }
@@ -284,7 +284,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "GroupChatZone",
 		Title:    "群聊区",
 		Subtitle: "定时站点群聊喊话（如青蛙求上传）并自动领取青蛙每日福利（1000蝌蚪）",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

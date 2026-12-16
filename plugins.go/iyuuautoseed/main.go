@@ -110,7 +110,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "IYUUAutoSeed",
 		StorageNamespace: "IYUUAutoSeed",
 		Name:             "IYUU自动辅种",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "iyuuautoseed",
 	}
 }
@@ -326,7 +326,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "IYUUAutoSeed",
 		Title:    "IYUU自动辅种",
 		Subtitle: "对接新版 2025.iyuu.cn API，批量匹配下载器做种 info_hash 并执行跨站自动辅种",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

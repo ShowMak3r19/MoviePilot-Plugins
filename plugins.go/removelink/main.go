@@ -100,7 +100,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "RemoveLink",
 		StorageNamespace: "RemoveLink",
 		Name:             "清理媒体文件",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "removelink",
 	}
 }
@@ -288,7 +288,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "RemoveLink",
 		Title:    "清理媒体文件",
 		Subtitle: "跟踪监控目录硬链接 inode 映射，删除任一侧媒体文件时自动联动清理同 inode 硬链、刮削文件与下载种子",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

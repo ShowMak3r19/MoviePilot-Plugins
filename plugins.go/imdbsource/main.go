@@ -1,11 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,39 @@ import (
 	"github.com/ShowMak3r19/MoviePilot-Plugins/plugins.go/internal/webui"
 )
 
-const kvCacheKey = "imdb_trending_cache"
+const (
+	kvCacheKey    = "imdb_trending_cache"
+	imdbGraphQL   = "https://caching.graphql.imdb.com/"
+	imdbUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+// Subset of official IMDb interest IDs (from wumode/MoviePilot-Plugins officialapi.py).
+var imdbInterestIDs = map[string]string{
+	"action":      "in0000001",
+	"adventure":   "in0000012",
+	"animation":   "in0000026",
+	"anime":       "in0000027",
+	"comedy":      "in0000034",
+	"sitcom":      "in0000044",
+	"crime":       "in0000052",
+	"documentary": "in0000060",
+	"docuseries":  "in0000061",
+	"drama":       "in0000076",
+	"family":      "in0000090",
+	"fantasy":     "in0000098",
+	"horror":      "in0000105",
+	"mystery":     "in0000139",
+	"romance":     "in0000152",
+	"sci-fi":      "in0000162",
+	"scifi":       "in0000162",
+	"sport":       "in0000174",
+	"thriller":    "in0000186",
+	"western":     "in0000191",
+	"isekai":      "in0000201",
+	"mecha":       "in0000204",
+	"shonen":      "in0000206",
+	"slice of life": "in0000208",
+}
 
 type Config struct {
 	Enabled   bool   `json:"enabled"`
@@ -39,6 +72,7 @@ type Plugin struct {
 	mu      sync.RWMutex
 	runMu   sync.Mutex
 	host    *pluginsdk.HostClient
+	httpCli *http.Client
 	cfg     Config
 	items   []IMDbItem
 	lastRun string
@@ -53,6 +87,7 @@ var (
 
 func NewPlugin() *Plugin {
 	return &Plugin{
+		httpCli: &http.Client{Timeout: 20 * time.Second},
 		cfg: Config{
 			Enabled:   false,
 			Proxy:     true,
@@ -77,7 +112,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "ImdbSource",
 		StorageNamespace: "ImdbSource",
 		Name:             "IMDb源与探索",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "imdbsource",
 	}
 }
@@ -232,20 +267,24 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 
 	rows := make([]map[string]any, 0, len(items))
 	for _, it := range items {
+		ratingStr := "-"
+		if it.Rating > 0 {
+			ratingStr = fmt.Sprintf("%.1f", it.Rating)
+		}
 		rows = append(rows, map[string]any{
 			"imdb_id":  it.IMDbID,
 			"title":    it.Title,
 			"year":     it.Year,
 			"type":     it.Type,
-			"rating":   fmt.Sprintf("%.1f", it.Rating),
+			"rating":   ratingStr,
 			"category": it.Category,
 		})
 	}
 	webui.WriteOK(w, webui.PanelState{
 		PluginID: "ImdbSource",
 		Title:    "IMDb源与探索",
-		Subtitle: "聚合 IMDb 热门榜单与兴趣专题（Anime/Documentary/Sitcom 等），支持实时刷新",
-		Version:  "1.0.0",
+		Subtitle: "对接 IMDb 官方 GraphQL 聚合热门榜单与兴趣专题（Anime/Documentary/Sitcom 等），支持实时刷新",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -255,7 +294,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		},
 		Fields: []webui.FieldSpec{
 			{Key: "enabled", Label: "启用插件", Type: "boolean", Default: false},
-			{Key: "proxy", Label: "使用宿主代理访问 IMDb", Type: "boolean", Default: true},
+			{Key: "proxy", Label: "优先环境代理访问 IMDb", Type: "boolean", Default: true},
 			{Key: "interests", Label: "关注分类（逗号分隔）", Type: "text", Default: "Anime,Documentary,Sitcom"},
 			{Key: "interval", Label: "刷新间隔（小时）", Type: "number", Default: 10},
 		},
@@ -272,6 +311,112 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 	}, "ok")
 }
 
+func (p *Plugin) queryGraphQL(ctx context.Context, first int, constraintExpr string) ([]IMDbItem, error) {
+	q := fmt.Sprintf(`query {
+  advancedTitleSearch(
+    first: %d
+    sort: {sortBy: POPULARITY, sortOrder: ASC}
+    constraints: {%s}
+  ) {
+    edges {
+      node {
+        title {
+          id
+          titleText { text }
+          releaseYear { year }
+          ratingsSummary { aggregateRating }
+          titleType { id }
+        }
+      }
+    }
+  }
+}`, first, constraintExpr)
+
+	payload, err := json.Marshal(map[string]any{"query": q})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, imdbGraphQL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/graphql+json, application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-imdb-client-name", "imdb-web-next-localized")
+	req.Header.Set("User-Agent", imdbUserAgent)
+
+	resp, err := p.httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("IMDb GraphQL HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Data struct {
+			AdvancedTitleSearch struct {
+				Edges []struct {
+					Node struct {
+						Title struct {
+							ID        string `json:"id"`
+							TitleText struct {
+								Text string `json:"text"`
+							} `json:"titleText"`
+							ReleaseYear *struct {
+								Year int `json:"year"`
+							} `json:"releaseYear"`
+							RatingsSummary *struct {
+								AggregateRating float64 `json:"aggregateRating"`
+							} `json:"ratingsSummary"`
+							TitleType struct {
+								ID string `json:"id"`
+							} `json:"titleType"`
+						} `json:"title"`
+					} `json:"node"`
+				} `json:"edges"`
+			} `json:"advancedTitleSearch"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+
+	out := make([]IMDbItem, 0, len(parsed.Data.AdvancedTitleSearch.Edges))
+	for _, edge := range parsed.Data.AdvancedTitleSearch.Edges {
+		t := edge.Node.Title
+		if t.ID == "" || t.TitleText.Text == "" {
+			continue
+		}
+		mt := "电影"
+		tid := strings.ToLower(t.TitleType.ID)
+		if strings.Contains(tid, "tvseries") || strings.Contains(tid, "miniseries") || strings.Contains(tid, "tvshort") {
+			mt = "电视剧"
+		}
+		yr := ""
+		if t.ReleaseYear != nil && t.ReleaseYear.Year > 0 {
+			yr = fmt.Sprintf("%d", t.ReleaseYear.Year)
+		}
+		rating := 0.0
+		if t.RatingsSummary != nil {
+			rating = t.RatingsSummary.AggregateRating
+		}
+		out = append(out, IMDbItem{
+			IMDbID: t.ID,
+			Title:  t.TitleText.Text,
+			Year:   yr,
+			Type:   mt,
+			Rating: rating,
+		})
+	}
+	return out, nil
+}
+
 func (p *Plugin) refresh(ctx context.Context) (string, error) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
@@ -280,79 +425,55 @@ func (p *Plugin) refresh(ctx context.Context) (string, error) {
 	cfg := p.cfg
 	host := p.host
 	p.mu.RUnlock()
-	if host == nil {
-		return "", fmt.Errorf("宿主客户端未就绪")
-	}
 
 	var collected []IMDbItem
 	seen := map[string]bool{}
 	now := time.Now().Format("2006-01-02 15:04:05")
 
-	// Query official public imdbapi.dev / suggestion endpoint via host NetFetch
-	queries := []struct {
-		label string
-		url   string
-	}{
-		{"热门电影", "https://api.imdbapi.dev/titles?types=MOVIE&sortBy=SORT_BY_POPULARITY&limit=20"},
-		{"热门剧集", "https://api.imdbapi.dev/titles?types=TV_SERIES&sortBy=SORT_BY_POPULARITY&limit=20"},
+	type spec struct {
+		label      string
+		first      int
+		constraint string
+	}
+	queries := []spec{
+		{"热门电影", 20, `titleTypeConstraint: {anyTitleTypeIds: ["movie"]}`},
+		{"热门剧集", 20, `titleTypeConstraint: {anyTitleTypeIds: ["tvSeries", "tvMiniSeries"]}`},
 	}
 	for _, interest := range webui.SplitCSV(cfg.Interests) {
-		queries = append(queries, struct {
-			label string
-			url   string
-		}{
-			label: interest,
-			url:   "https://api.imdbapi.dev/titles?genres=" + url.QueryEscape(interest) + "&sortBy=SORT_BY_POPULARITY&limit=10",
-		})
+		key := strings.ToLower(strings.TrimSpace(interest))
+		if inID, ok := imdbInterestIDs[key]; ok {
+			queries = append(queries, spec{
+				label:      interest,
+				first:      12,
+				constraint: fmt.Sprintf(`interestConstraint: {allInterestIds: ["%s"]}`, inID),
+			})
+		} else {
+			safeGenre := strings.ReplaceAll(interest, `"`, "")
+			queries = append(queries, spec{
+				label:      interest,
+				first:      12,
+				constraint: fmt.Sprintf(`genreConstraint: {allGenreIds: ["%s"]}`, safeGenre),
+			})
+		}
 	}
 
+	var firstErr error
 	for _, q := range queries {
-		resp, err := host.NetFetch(ctx, pluginsdk.NetFetchRequest{
-			Method:         http.MethodGet,
-			URL:            q.url,
-			UseProxy:       cfg.Proxy,
-			TimeoutSeconds: 20,
-			Headers:        map[string]string{"Accept": "application/json"},
-		})
-		if err != nil || resp == nil || resp.StatusCode >= 400 {
+		items, err := p.queryGraphQL(ctx, q.first, q.constraint)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
-		var body struct {
-			Titles []struct {
-				ID           string `json:"id"`
-				Type         string `json:"type"`
-				PrimaryTitle string `json:"primaryTitle"`
-				StartYear    int    `json:"startYear"`
-				Rating       struct {
-					AggregateRating float64 `json:"aggregateRating"`
-				} `json:"rating"`
-			} `json:"titles"`
-		}
-		if err := json.Unmarshal([]byte(resp.Body), &body); err != nil {
-			continue
-		}
-		for _, t := range body.Titles {
-			if t.ID == "" || seen[t.ID] {
+		for _, it := range items {
+			if seen[it.IMDbID] {
 				continue
 			}
-			seen[t.ID] = true
-			mt := "电影"
-			if strings.Contains(strings.ToUpper(t.Type), "TV") {
-				mt = "电视剧"
-			}
-			yr := ""
-			if t.StartYear > 0 {
-				yr = fmt.Sprintf("%d", t.StartYear)
-			}
-			collected = append(collected, IMDbItem{
-				IMDbID:    t.ID,
-				Title:     t.PrimaryTitle,
-				Year:      yr,
-				Type:      mt,
-				Rating:    t.Rating.AggregateRating,
-				Category:  q.label,
-				UpdatedAt: now,
-			})
+			seen[it.IMDbID] = true
+			it.Category = q.label
+			it.UpdatedAt = now
+			collected = append(collected, it)
 		}
 	}
 
@@ -363,8 +484,13 @@ func (p *Plugin) refresh(ctx context.Context) (string, error) {
 	p.lastRun = now
 	cp := append([]IMDbItem(nil), p.items...)
 	p.mu.Unlock()
-	_ = host.KVSet(ctx, kvCacheKey, cp)
+	if host != nil {
+		_ = host.KVSet(ctx, kvCacheKey, cp)
+	}
 
+	if len(collected) == 0 && firstErr != nil {
+		return fmt.Sprintf("IMDb 榜单刷新失败: %v", firstErr), firstErr
+	}
 	return fmt.Sprintf("IMDb 榜单刷新完成：获取 %d 条热门影视", len(collected)), nil
 }
 

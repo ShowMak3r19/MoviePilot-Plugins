@@ -107,7 +107,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "TorrentTransfer",
 		StorageNamespace: "TorrentTransfer",
 		Name:             "自动转移做种",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "torrenttransfer",
 	}
 }
@@ -326,7 +326,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "TorrentTransfer",
 		Title:    "自动转移做种",
 		Subtitle: "从源下载器（如 QB）筛选保种任务，经 /BT_backup 自动转移至目标下载器（如 TR）继续做种",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

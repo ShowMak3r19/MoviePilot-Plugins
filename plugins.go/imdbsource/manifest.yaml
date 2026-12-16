@@ -3,7 +3,7 @@ runtime: binary
 id: ImdbSource
 storage_namespace: ImdbSource
 name: IMDb源与探索
-version: 1.0.0
+version: 1.0.1
 min_core_version: "1.0.0"
 description: 提供 IMDb 热门榜单与分类（Anime/Documentary/Sitcom 等）探索、IMDb ID 转 TMDB 识别以及一键提交订阅能力（移植自 wumode/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of wumode)
@@ -44,5 +44,5 @@ sidebar_nav:
     order: 45
 ui:
   mode: hybrid
-  iframe_entry: ui/index.html
+  esm_entry: ui/panel.html
   mount_protocol: iframe

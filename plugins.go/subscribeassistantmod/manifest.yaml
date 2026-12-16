@@ -3,7 +3,7 @@ runtime: binary
 id: SubscribeAssistantMod
 storage_namespace: SubscribeAssistantMod
 name: 订阅助手魔改版
-version: 1.0.0
+version: 1.0.1
 min_core_version: "1.0.0"
 description: 订阅全生命周期自动化管理：未开播剧集自动暂停/待定、开播自动恢复、下载中防重复暂挂、以及按元数据定时巡检洗版状态（移植自 InfinityPacer & Seed680）。
 author: ShowMak3r19 (port of InfinityPacer, Seed680)
@@ -48,5 +48,5 @@ sidebar_nav:
     order: 43
 ui:
   mode: hybrid
-  iframe_entry: ui/index.html
+  esm_entry: ui/panel.html
   mount_protocol: iframe

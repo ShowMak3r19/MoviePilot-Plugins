@@ -86,7 +86,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SiteRefresh",
 		StorageNamespace: "SiteRefresh",
 		Name:             "站点自动更新",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "siterefresh",
 	}
 }
@@ -272,7 +272,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "SiteRefresh",
 		Title:    "站点自动更新",
 		Subtitle: "定时检测 Cookie 有效性，失效时自动尝试登录（支持 FlareSolverr 过盾）并加密写回本地 CookieCloud",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

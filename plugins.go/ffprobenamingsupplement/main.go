@@ -87,7 +87,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "FFprobeNamingSupplement",
 		StorageNamespace: "FFprobeNamingSupplement",
 		Name:             "ffprobe命名补充",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "ffprobenamingsupplement",
 	}
 }
@@ -296,7 +296,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "FFprobeNamingSupplement",
 		Title:    "ffprobe命名补充",
 		Subtitle: "监听整理完成事件，利用内置 ffprobe 为缺失规格的本地媒体文件补全分辨率/HDR/音视频编码标签",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{

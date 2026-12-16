@@ -82,7 +82,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SaDiscoverSub",
 		StorageNamespace: "SaDiscoverSub",
 		Name:             "神医媒体订阅请求",
-		Version:          "1.0.0",
+		Version:          "1.0.1",
 		Binary:           "sadiscoversub",
 	}
 }
@@ -240,7 +240,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "SaDiscoverSub",
 		Title:    "神医媒体订阅请求",
 		Subtitle: "接收 Emby 神医探索频道 library.subscribe Webhook 并自动查重与创建订阅",
-		Version:  "1.0.0",
+		Version:  "1.0.1",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
 		Notice:   "Emby Webhook 地址配置为：http://<MP地址>:<端口>/api/v1/plugin/proxy/SaDiscoverSub/webhook?token=<API_TOKEN>\n事件勾选：library.subscribe（神医媒体订阅请求）",
