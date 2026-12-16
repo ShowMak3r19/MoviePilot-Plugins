@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -83,7 +85,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "DoubanSync",
 		StorageNamespace: "DoubanSync",
 		Name:             "豆瓣想看",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "doubansync",
 	}
 }
@@ -271,7 +273,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "DoubanSync",
 		Title:    "豆瓣想看",
 		Subtitle: "同步豆瓣用户想看 RSS 数据，经 TMDB 识别与媒体库查重后自动添加订阅",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -342,13 +344,13 @@ func (p *Plugin) syncAll(ctx context.Context) (string, error) {
 
 	for _, uid := range users {
 		feedURL := fmt.Sprintf("https://www.douban.com/feed/people/%s/interests", uid)
-		resp, err := host.FetchRSSFeed(ctx, pluginsdk.RSSFetchRequest{URL: feedURL, TimeoutSec: 30})
+		body, err := fetchDoubanRSS(ctx, host, feedURL)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("用户 %s RSS 拉取失败: %v", uid, err))
 			continue
 		}
 		var doc rssDoc
-		if err := xml.Unmarshal([]byte(resp.Body), &doc); err != nil {
+		if err := xml.Unmarshal(body, &doc); err != nil {
 			errs = append(errs, fmt.Sprintf("用户 %s RSS 解析失败: %v", uid, err))
 			continue
 		}
@@ -493,6 +495,63 @@ func (p *Plugin) record(ctx context.Context, item HistoryItem) {
 	if host != nil {
 		_ = host.KVSet(ctx, kvHistoryKey, cp)
 	}
+}
+
+func fetchDoubanRSS(ctx context.Context, host *pluginsdk.HostClient, feedURL string) ([]byte, error) {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+			if c, err := d.DialContext(dctx, "tcp4", addr); err == nil {
+				return c, nil
+			}
+			return d.DialContext(dctx, network, addr)
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	cli := &http.Client{Timeout: 20 * time.Second, Transport: tr}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+		if err != nil {
+			lastErr = err
+			break
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+		resp, err := cli.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode == http.StatusOK && len(raw) > 0 {
+			return raw, nil
+		}
+		lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	// Fallback to host FetchRSSFeed if direct fetch failed
+	if host != nil {
+		if resp, err := host.FetchRSSFeed(ctx, pluginsdk.RSSFetchRequest{URL: feedURL, TimeoutSec: 25}); err == nil && resp != nil && len(resp.Body) > 0 {
+			return []byte(resp.Body), nil
+		}
+	}
+	return nil, lastErr
 }
 
 func parseRSSDate(s string) (time.Time, error) {
