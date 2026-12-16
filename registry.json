@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T06:04:03Z",
+  "updated_at": "2026-12-16T06:18:26Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -252,7 +252,7 @@
     {
       "id": "MediaServerMsgAI",
       "name": "媒体库服务器通知AI版",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
       "description": "接收 Emby/Jellyfin Webhook，基于 TMDB 元数据推送清爽版入库/播放/登录/评分通知，支持剧集智能时间窗聚合与连续集号合并（移植自 jxxghp/MoviePilot-Plugins AI 版）。",
@@ -272,14 +272,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.2/MediaServerMsgAI-1.0.2-linux-amd64.tar.gz",
-          "sha256": "0fcbc22f5a701bd3ff9279e016dfc80c828e467c93d8b408ac4c9963aa0020f5",
-          "size": 3486907
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.3/MediaServerMsgAI-1.0.3-linux-amd64.tar.gz",
+          "sha256": "ffd8d3e73a2677db42b8ad29e0f89c9ee96cde6154892224daa083ee26affbce",
+          "size": 3521650
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.2/MediaServerMsgAI-1.0.2-linux-arm64.tar.gz",
-          "sha256": "7a358898f4663ac97ace52d9c759f391e5307b6c36e360a9c696832f2bc84032",
-          "size": 3140873
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.3/MediaServerMsgAI-1.0.3-linux-arm64.tar.gz",
+          "sha256": "8e5e9ee01faab7f96f7de613e016aa302f29dc677d3a196299631ee3d3182faa",
+          "size": 3179009
         }
       }
     },

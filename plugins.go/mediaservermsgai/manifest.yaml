@@ -3,7 +3,7 @@ runtime: binary
 id: MediaServerMsgAI
 storage_namespace: mediaservermsgai
 name: 媒体库服务器通知AI版
-version: 1.0.2
+version: 1.0.3
 min_core_version: "1.0.0"
 description: 接收 Emby/Jellyfin Webhook，基于 TMDB 元数据推送清爽版入库/播放/登录/评分通知，支持剧集智能时间窗聚合与连续集号合并（移植自 jxxghp/MoviePilot-Plugins AI 版）。
 author: ShowMak3r19 (port of jxxghp)

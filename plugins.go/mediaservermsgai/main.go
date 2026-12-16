@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path"
@@ -115,6 +119,9 @@ type Config struct {
 	OverviewMaxLength    int      `json:"overview_max_length"`
 	EmbyHost             string   `json:"emby_host"`
 	EmbyAPIKey           string   `json:"emby_api_key"`
+	TGBotToken           string   `json:"tg_bot_token"`
+	TGChatID             string   `json:"tg_chat_id"`
+	TGAPIBase            string   `json:"tg_api_base"`
 }
 
 type HistoryItem struct {
@@ -204,7 +211,7 @@ func defaultTypes() []string {
 
 func NewPlugin() *Plugin {
 	return &Plugin{
-		httpCli: &http.Client{Timeout: 8 * time.Second},
+		httpCli: &http.Client{Timeout: 15 * time.Second},
 		cfg: Config{
 			Enabled:              false,
 			Types:                defaultTypes(),
@@ -233,7 +240,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "MediaServerMsgAI",
 		StorageNamespace: "mediaservermsgai",
 		Name:             "媒体库服务器通知AI版",
-		Version:          "1.0.2",
+		Version:          "1.0.3",
 		Binary:           "mediaservermsgai",
 	}
 }
@@ -258,6 +265,15 @@ func (p *Plugin) applyConfigMap(m map[string]any) {
 	}
 	if k := strings.TrimSpace(webui.AsString(m, "emby_api_key", "")); k != "" {
 		p.cfg.EmbyAPIKey = k
+	}
+	if tk := strings.TrimSpace(webui.AsString(m, "tg_bot_token", "")); tk != "" {
+		p.cfg.TGBotToken = tk
+	}
+	if cid := strings.TrimSpace(webui.AsString(m, "tg_chat_id", "")); cid != "" {
+		p.cfg.TGChatID = cid
+	}
+	if base := strings.TrimRight(strings.TrimSpace(webui.AsString(m, "tg_api_base", "")), "/"); base != "" {
+		p.cfg.TGAPIBase = base
 	}
 	if raw, ok := m["types"]; ok && raw != nil {
 		var list []string
@@ -291,6 +307,9 @@ func (p *Plugin) configMapLocked() map[string]any {
 		"overview_max_length":    p.cfg.OverviewMaxLength,
 		"emby_host":              p.cfg.EmbyHost,
 		"emby_api_key":           p.cfg.EmbyAPIKey,
+		"tg_bot_token":           p.cfg.TGBotToken,
+		"tg_chat_id":             p.cfg.TGChatID,
+		"tg_api_base":            p.cfg.TGAPIBase,
 	}
 }
 
@@ -416,14 +435,15 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "MediaServerMsgAI",
 		Title:    "媒体库服务器通知AI版",
 		Subtitle: "接收 Emby Webhook，融合 Emby 详情与 TMDB 元数据，按原版清爽排版与剧集聚合推送通知",
-		Version:  "1.0.2",
+		Version:  "1.0.3",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
-		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>&source=Emby\n配置 Emby 地址与 API Key 可自动补全演员、地区、连载状态与路径分类。",
+		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>&source=Emby\n已配置 Emby 详情增强与 Telegram 标题超链接 Rich HTML 卡片渲染。",
 		KPIs: []webui.KPI{
 			{Label: "已推送条数", Value: len(hist)},
 			{Label: "剧集聚合窗口(秒)", Value: cfg.AggregateTime},
 			{Label: "Emby 详情增强", Value: map[bool]string{true: "已启用", false: "未配置"}[cfg.EmbyHost != "" && cfg.EmbyAPIKey != ""]},
+			{Label: "TG 标题超链", Value: map[bool]string{true: "已启用", false: "默认渠道"}[cfg.TGBotToken != "" && cfg.TGChatID != ""]},
 		},
 		Fields: []webui.FieldSpec{
 			{Key: "enabled", Label: "启用插件", Type: "boolean", Default: false},
@@ -433,6 +453,9 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "overview_max_length", Label: "简介最大字数", Type: "number", Default: defaultOverviewMaxLen},
 			{Key: "emby_host", Label: "Emby 地址（用于补全演员/地区/状态）", Type: "text", Placeholder: "http://192.168.0.106:8096"},
 			{Key: "emby_api_key", Label: "Emby API Key", Type: "password"},
+			{Key: "tg_bot_token", Label: "Telegram Bot Token（可选，用于标题 TMDB 超链接 Rich HTML）", Type: "password"},
+			{Key: "tg_chat_id", Label: "Telegram Chat ID", Type: "text"},
+			{Key: "tg_api_base", Label: "Telegram API 地址（留空默认官方）", Type: "text", Placeholder: "https://api.telegram.org"},
 			{Key: "types", Label: "监听事件列表（逗号分隔）", Type: "textarea", Full: true, Default: strings.Join(defaultTypes(), ",")},
 		},
 		Config: cfgMap,
@@ -942,9 +965,11 @@ func (p *Plugin) flushAggregate(seriesKey string) {
 	meta := p.enrichMetadata(ctx, first, "tv", seriesName)
 	titleYear := formatTitleWithYear(meta.Title, meta.Year)
 	serverName := getServerNameCN(first.Server.Name)
-	title := fmt.Sprintf("%s 已入库 (含%d个文件) %s", titleYear, len(b.events), serverName)
+	suffix := fmt.Sprintf("已入库 (含%d个文件) %s", len(b.events), serverName)
+	title := fmt.Sprintf("%s %s", titleYear, suffix)
 	text := p.buildFormattedBody(meta, epSummary, nil)
-	p.sendAndRecord(ctx, "library.new(聚合)", title, text, meta.ImageURL, meta.TMDBURL, len(b.events))
+	richHTML := p.buildTelegramRichHTML(titleYear, suffix, meta, epSummary, nil)
+	p.sendAndRecord(ctx, "library.new(聚合)", title, text, meta.ImageURL, meta.TMDBURL, richHTML, len(b.events))
 }
 
 func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
@@ -973,7 +998,7 @@ func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
 		if strings.TrimSpace(ev.User.Name) != "" {
 			lines = append(lines, fmt.Sprintf("👤 用户：%s", strings.TrimSpace(ev.User.Name)))
 		}
-		p.sendAndRecord(ctx, evName, "🔔 媒体服务器通知测试", strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", 1)
+		p.sendAndRecord(ctx, evName, "🔔 媒体服务器通知测试", strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", "", 1)
 		return
 	case strings.Contains(evName, "authenticated"):
 		status := "登录成功"
@@ -991,7 +1016,7 @@ func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
 			lines = append(lines, fmt.Sprintf("🌐 IP：%s", ev.Session.RemoteEnd))
 		}
 		lines = append(lines, fmt.Sprintf("🖥️ 服务器：%s", serverName))
-		p.sendAndRecord(ctx, evName, fmt.Sprintf("🔐 %s提醒", status), strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", 1)
+		p.sendAndRecord(ctx, evName, fmt.Sprintf("🔐 %s提醒", status), strings.Join(lines, "\n"), defaultEmbyFallbackImg, "", "", 1)
 		return
 	}
 
@@ -1033,34 +1058,326 @@ func (p *Plugin) processSingle(ctx context.Context, ev *webhookEvent) {
 	if actionBase == "" {
 		actionBase = "通知"
 	}
-	title := fmt.Sprintf("%s %s%s %s", titleYear, typeCN, actionBase, serverName)
+	suffix := fmt.Sprintf("%s%s %s", typeCN, actionBase, serverName)
+	title := fmt.Sprintf("%s %s", titleYear, suffix)
 
 	var extraEv *webhookEvent
 	if evName != "library.new" {
 		extraEv = ev
 	}
 	text := p.buildFormattedBody(meta, seasonEp, extraEv)
-	p.sendAndRecord(ctx, evName, title, text, meta.ImageURL, meta.TMDBURL, 1)
+	richHTML := p.buildTelegramRichHTML(titleYear, suffix, meta, seasonEp, extraEv)
+	p.sendAndRecord(ctx, evName, title, text, meta.ImageURL, meta.TMDBURL, richHTML, 1)
 }
 
-func (p *Plugin) sendAndRecord(ctx context.Context, evName, title, text, image, link string, count int) {
+func (p *Plugin) buildTelegramRichHTML(titleYear, suffix string, meta richMeta, seasonEp string, ev *webhookEvent) string {
+	p.mu.RLock()
+	maxOv := p.cfg.OverviewMaxLength
+	p.mu.RUnlock()
+	if maxOv <= 0 {
+		maxOv = defaultOverviewMaxLen
+	}
+
+	var blocks []string
+	if meta.TMDBURL != "" {
+		blocks = append(blocks, fmt.Sprintf(`<p><b><a href="%s">%s</a> %s</b></p>`,
+			html.EscapeString(meta.TMDBURL), html.EscapeString(titleYear), html.EscapeString(suffix)))
+	} else {
+		blocks = append(blocks, fmt.Sprintf(`<p><b>%s %s</b></p>`,
+			html.EscapeString(titleYear), html.EscapeString(suffix)))
+	}
+
+	type kv struct{ k, v string }
+	var shortRows, wideRows []kv
+	if meta.Category != "" {
+		shortRows = append(shortRows, kv{"📂 分类", meta.Category})
+	}
+	if meta.Rating > 0 {
+		shortRows = append(shortRows, kv{"⭐️ 评分", fmt.Sprintf("%.1f/10", meta.Rating)})
+	}
+	if seasonEp != "" {
+		if len([]rune(seasonEp)) <= 16 {
+			shortRows = append(shortRows, kv{"📺 季集", seasonEp})
+		} else {
+			wideRows = append(wideRows, kv{"📺 季集", seasonEp})
+		}
+	}
+	if meta.Region != "" {
+		shortRows = append(shortRows, kv{"🏳️ 地区", meta.Region})
+	}
+	if meta.Status != "" {
+		shortRows = append(shortRows, kv{"📡 状态", meta.Status})
+	}
+	if len(meta.Genres) > 0 {
+		g := meta.Genres
+		if len(g) > 3 {
+			g = g[:3]
+		}
+		wideRows = append(wideRows, kv{"🎭 类型", strings.Join(g, "、")})
+	}
+	if len(meta.Actors) > 0 {
+		a := meta.Actors
+		if len(a) > 3 {
+			a = a[:3]
+		}
+		wideRows = append(wideRows, kv{"🎬 演员", strings.Join(a, "、")})
+	}
+	if ev != nil {
+		if strings.TrimSpace(ev.User.Name) != "" {
+			shortRows = append(shortRows, kv{"👤 用户", strings.TrimSpace(ev.User.Name)})
+		}
+		if dev := strings.TrimSpace(strings.TrimSpace(ev.Session.Client) + " " + strings.TrimSpace(ev.Session.DeviceName)); dev != "" {
+			wideRows = append(wideRows, kv{"📱 设备", dev})
+		}
+		if strings.TrimSpace(ev.Session.RemoteEnd) != "" {
+			wideRows = append(wideRows, kv{"🌐 IP", strings.TrimSpace(ev.Session.RemoteEnd)})
+		}
+	}
+
+	if len(shortRows) > 0 || len(wideRows) > 0 {
+		var tbl strings.Builder
+		tbl.WriteString("<table bordered striped compact>")
+		for i := 0; i < len(shortRows); i += 2 {
+			r1 := shortRows[i]
+			if i+1 < len(shortRows) {
+				r2 := shortRows[i+1]
+				tbl.WriteString(fmt.Sprintf("<tr><td>%s</td><td><b>%s</b></td><td>%s</td><td><b>%s</b></td></tr>",
+					html.EscapeString(r1.k), html.EscapeString(r1.v), html.EscapeString(r2.k), html.EscapeString(r2.v)))
+			} else {
+				tbl.WriteString(fmt.Sprintf(`<tr><td>%s</td><td colspan="3"><b>%s</b></td></tr>`,
+					html.EscapeString(r1.k), html.EscapeString(r1.v)))
+			}
+		}
+		for _, w := range wideRows {
+			tbl.WriteString(fmt.Sprintf(`<tr><td>%s</td><td colspan="3">%s</td></tr>`,
+				html.EscapeString(w.k), html.EscapeString(w.v)))
+		}
+		tbl.WriteString("</table>")
+		blocks = append(blocks, tbl.String())
+	}
+
+	if ov := strings.TrimSpace(meta.Overview); ov != "" {
+		runes := []rune(ov)
+		if len(runes) > maxOv {
+			ov = strings.TrimSpace(string(runes[:maxOv])) + "..."
+		}
+		blocks = append(blocks, "<hr/>")
+		blocks = append(blocks, fmt.Sprintf("<p><b>📖 剧情简介</b><br>%s</p>", html.EscapeString(ov)))
+	}
+	blocks = append(blocks, fmt.Sprintf("<footer>⏰ 时间：%s</footer>", time.Now().Format("2006-01-02 15:04:05")))
+	return strings.Join(blocks, "\n")
+}
+
+func (p *Plugin) fetchCoverImage(ctx context.Context, imageURL string) ([]byte, string, string) {
+	u := strings.TrimSpace(imageURL)
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return nil, "", ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", ""
+	}
+	resp, err := p.httpCli.Do(req)
+	if err != nil || resp == nil {
+		return nil, "", ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil || len(data) == 0 {
+		return nil, "", ""
+	}
+	ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		ct = http.DetectContentType(data)
+	}
+	if !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		return nil, "", ""
+	}
+	ext := ".jpg"
+	switch strings.ToLower(ct) {
+	case "image/png":
+		ext = ".png"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	}
+	return data, "cover" + ext, ct
+}
+
+func (p *Plugin) callTelegramSendRich(ctx context.Context, base, tok, chatID, htmlBody string, coverBytes []byte, coverName, coverMime string) (bool, string) {
+	richObj := map[string]any{"html": htmlBody}
+	useMultipart := len(coverBytes) > 0 && strings.Contains(htmlBody, "tg://photo?id=cover")
+	if useMultipart {
+		richObj["media"] = []map[string]any{
+			{
+				"id": "cover",
+				"media": map[string]any{
+					"type":  "photo",
+					"media": "attach://cover",
+				},
+			},
+		}
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/sendRichMessage", base, tok)
+	var req *http.Request
+	var err error
+	if useMultipart {
+		rmJSON, merr := json.Marshal(richObj)
+		if merr != nil {
+			return false, merr.Error()
+		}
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.WriteField("chat_id", chatID)
+		_ = w.WriteField("rich_message", string(rmJSON))
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="cover"; filename="%s"`, coverName))
+		h.Set("Content-Type", coverMime)
+		part, perr := w.CreatePart(h)
+		if perr != nil {
+			return false, perr.Error()
+		}
+		_, _ = part.Write(coverBytes)
+		_ = w.Close()
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+		if err == nil {
+			req.Header.Set("Content-Type", w.FormDataContentType())
+		}
+	} else {
+		body, _ := json.Marshal(map[string]any{
+			"chat_id":      chatID,
+			"rich_message": richObj,
+		})
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	}
+	if err != nil {
+		return false, "build request failed"
+	}
+	resp, derr := p.httpCli.Do(req)
+	if derr != nil || resp == nil {
+		return false, strings.ReplaceAll(fmt.Sprint(derr), tok, "<REDACTED>")
+	}
+	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && strings.Contains(string(rawResp), `"ok":true`) {
+		return true, ""
+	}
+	return false, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+}
+
+func (p *Plugin) sendTelegramRichHTML(ctx context.Context, richHTML, fallbackTitle, fallbackText, imageURL, tmdbURL string) error {
+	p.mu.RLock()
+	tok := p.cfg.TGBotToken
+	chatID := p.cfg.TGChatID
+	base := p.cfg.TGAPIBase
+	p.mu.RUnlock()
+	if tok == "" || chatID == "" {
+		return fmt.Errorf("未配置 Telegram 凭据")
+	}
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+
+	// 1. Primary: Telegram Bot API 10.1+ sendRichMessage with multipart cover photo (matching MP-Go core)
+	coverBytes, coverName, coverMime := p.fetchCoverImage(ctx, imageURL)
+	htmlWithCover := richHTML
+	if len(coverBytes) > 0 {
+		htmlWithCover = `<img src="tg://photo?id=cover"/>` + "\n" + richHTML
+	} else if strings.HasPrefix(imageURL, "http://") || strings.HasPrefix(imageURL, "https://") {
+		htmlWithCover = fmt.Sprintf(`<img src="%s"/>`, html.EscapeString(imageURL)) + "\n" + richHTML
+	}
+
+	if ok, reason := p.callTelegramSendRich(ctx, base, tok, chatID, htmlWithCover, coverBytes, coverName, coverMime); ok {
+		return nil
+	} else {
+		fmt.Fprintf(os.Stderr, "[MediaServerMsgAI] sendRichMessage(with cover) failed: %s\n", reason)
+		// Retry without image in case cover attachment was rejected
+		if htmlWithCover != richHTML {
+			if ok2, reason2 := p.callTelegramSendRich(ctx, base, tok, chatID, richHTML, nil, "", ""); ok2 {
+				return nil
+			} else {
+				fmt.Fprintf(os.Stderr, "[MediaServerMsgAI] sendRichMessage(no cover) failed: %s\n", reason2)
+			}
+		}
+	}
+
+	// 2. Fallback: sendPhoto with classic HTML caption (preserving clickable title hyperlink)
+	capTitle := html.EscapeString(fallbackTitle)
+	if tmdbURL != "" {
+		capTitle = fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(tmdbURL), capTitle)
+	}
+	caption := fmt.Sprintf("<b>%s</b>\n%s", capTitle, html.EscapeString(fallbackText))
+	if r := []rune(caption); len(r) > 1000 {
+		caption = string(r[:1000]) + "..."
+	}
+	fbBody, _ := json.Marshal(map[string]any{
+		"chat_id":    chatID,
+		"photo":      imageURL,
+		"caption":    caption,
+		"parse_mode": "HTML",
+	})
+	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/bot%s/sendPhoto", base, tok), bytes.NewReader(fbBody))
+	if err != nil {
+		return err
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := p.httpCli.Do(req2)
+	if err != nil {
+		return err
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode >= 400 {
+		return fmt.Errorf("Telegram sendPhoto HTTP %d", resp2.StatusCode)
+	}
+	return nil
+}
+
+func (p *Plugin) sendAndRecord(ctx context.Context, evName, title, text, image, link, richHTML string, count int) {
 	p.mu.RLock()
 	host := p.host
+	hasDirectTG := p.cfg.TGBotToken != "" && p.cfg.TGChatID != ""
 	p.mu.RUnlock()
-	if host != nil {
-		req := pluginsdk.NotifyMessageRequest{
+
+	if hasDirectTG && richHTML != "" {
+		// Send native Rich HTML (with clickable TMDB title hyperlink) directly to Telegram
+		if err := p.sendTelegramRichHTML(ctx, richHTML, title, text, image, link); err != nil && host != nil {
+			// Fallback to host telegram channel if direct send fails
+			_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+				Channel: "telegram",
+				MType:   "媒体服务器",
+				Title:   title,
+				Text:    text,
+				Image:   image,
+				Link:    link,
+			})
+		}
+		// Send clean news card to WeChat via host
+		if host != nil {
+			_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+				Channel: "wechat",
+				MType:   "媒体服务器",
+				Title:   title,
+				Text:    text,
+				Image:   image,
+				Link:    link,
+			})
+		}
+	} else if host != nil {
+		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "媒体服务器",
 			Title: title,
 			Text:  text,
 			Image: image,
 			Link:  link,
-		}
-		if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
-			req.Buttons = [][]pluginsdk.NotifyButton{
-				{{Text: "🔗 TMDB 详情", URL: link}},
-			}
-		}
-		_, _ = host.SendMessage(ctx, req)
+		})
 	}
 	item := HistoryItem{
 		Time:   time.Now().Format("2006-01-02 15:04:05"),
