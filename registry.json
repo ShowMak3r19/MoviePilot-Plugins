@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T06:18:26Z",
+  "updated_at": "2026-12-16T09:56:36Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -149,7 +149,7 @@
     {
       "id": "HanHanRescueSeeding",
       "name": "憨憨保种区",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时扫描憨憨保种区低做种数种子（如 1-4 人做种），自动下载并推送至 qBittorrent/Transmission 强制保种，支持标签、保存路径、单轮上限与历史去重（移植自 Seed680/MoviePilot-Plugins）。",
@@ -168,14 +168,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.1/HanHanRescueSeeding-1.0.1-linux-amd64.tar.gz",
-          "sha256": "bef0db66de3f92b7be95829b1919ed1c267a77121847954aef0b5edd2dd937ae",
-          "size": 3493145
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.4/HanHanRescueSeeding-1.0.2-linux-amd64.tar.gz",
+          "sha256": "42c2be1663683c4180546ace050df201561243188895a8c9cd20b3cdf5246189",
+          "size": 3527411
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.1/HanHanRescueSeeding-1.0.1-linux-arm64.tar.gz",
-          "sha256": "7627eca4954d37abc244622b33de6ba2ce2607fd46eaa4e7aa442fde2af741a3",
-          "size": 3148536
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.4/HanHanRescueSeeding-1.0.2-linux-arm64.tar.gz",
+          "sha256": "58e024fc142c5e26f177046959ca856011696492fc4132294dc8c107c66b5c98",
+          "size": 3180834
         }
       }
     },

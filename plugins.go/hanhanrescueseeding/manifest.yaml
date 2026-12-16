@@ -3,7 +3,7 @@ runtime: binary
 id: HanHanRescueSeeding
 storage_namespace: HanHanRescueSeeding
 name: 憨憨保种区
-version: 1.0.1
+version: 1.0.2
 min_core_version: "1.0.0"
 description: 定时扫描憨憨保种区低做种数种子（如 1-4 人做种），自动下载并推送至 qBittorrent/Transmission 强制保种，支持标签、保存路径、单轮上限与历史去重（移植自 Seed680/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of Seed680)

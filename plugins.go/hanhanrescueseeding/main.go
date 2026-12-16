@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -51,6 +52,7 @@ type HistoryItem struct {
 	Time      string `json:"time"`
 	TorrentID string `json:"torrent_id"`
 	Title     string `json:"title"`
+	Size      string `json:"size,omitempty"`
 	Seeders   int    `json:"seeders"`
 	Status    string `json:"status"`
 }
@@ -105,7 +107,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "HanHanRescueSeeding",
 		StorageNamespace: "HanHanRescueSeeding",
 		Name:             "憨憨保种区",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "hanhanrescueseeding",
 	}
 }
@@ -298,6 +300,13 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		webui.WriteOK(w, map[string]any{"message": msg}, msg)
+	case clean == "/preview_notify" && r.Method == http.MethodPost:
+		msg, err := p.previewRescueNotify(r.Context())
+		if err != nil {
+			webui.WriteErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		webui.WriteOK(w, map[string]any{"message": msg}, msg)
 	case clean == "/clear" && r.Method == http.MethodPost:
 		p.mu.Lock()
 		p.history = nil
@@ -326,6 +335,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"time":       h.Time,
 			"torrent_id": h.TorrentID,
 			"title":      h.Title,
+			"size":       nonEmptyOr(h.Size, "-"),
 			"seeders":    h.Seeders,
 			"status":     h.Status,
 		})
@@ -334,7 +344,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 		PluginID: "HanHanRescueSeeding",
 		Title:    "憨憨保种区",
 		Subtitle: "自动扫描憨憨保种区低做种种子并推送至下载器保种",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -371,6 +381,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "time", Label: "时间"},
 			{Key: "torrent_id", Label: "种子 ID"},
 			{Key: "title", Label: "标题"},
+			{Key: "size", Label: "体积"},
 			{Key: "seeders", Label: "做种数"},
 			{Key: "status", Label: "状态"},
 		},
@@ -379,10 +390,26 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 }
 
 var (
+	reCardName   = regexp.MustCompile(`(?s)details\.php\?id=(\d+)[^'"]*['"][^>]*torrent-info-text-name[^>]*>([^<]+)<`)
+	reCardSub    = regexp.MustCompile(`(?s)torrent-info-text-small_name[^>]*>([^<]*)<`)
+	reCardSize   = regexp.MustCompile(`(?s)torrent-info-text-size[^>]*>\s*([^<]+?)\s*<`)
+	reCardSeed   = regexp.MustCompile(`(?s)torrent-info-text-seeders[^>]*>(.*?)</div>`)
+	reHTMLTags   = regexp.MustCompile(`<[^>]+>`)
+	reDigits     = regexp.MustCompile(`(\d+)`)
 	reRescueLink = regexp.MustCompile(`details\.php\?id=(\d+)[^"]*"[^>]*title="([^"]*)"`)
 	reDownloadID = regexp.MustCompile(`download\.php\?id=(\d+)(?:&amp;|&)passkey=([a-zA-Z0-9]+)`)
 	rePasskey    = regexp.MustCompile(`passkey=([a-zA-Z0-9]{16,64})`)
+	reSizeVal    = regexp.MustCompile(`(?i)([\d.]+)\s*(Ti?B|Gi?B|Mi?B|Ki?B|B)\b`)
 )
+
+type rescueCandidate struct {
+	ID          string
+	DisplayName string
+	RawName     string
+	SizeText    string
+	SizeBytes   int64
+	Seeders     int
+}
 
 func parseRange(raw string) (int, int) {
 	parts := strings.Split(strings.TrimSpace(raw), "-")
@@ -397,6 +424,312 @@ func parseRange(raw string) (int, int) {
 		return 1, n
 	}
 	return 1, 4
+}
+
+func parseSizeBytes(raw string) int64 {
+	m := reSizeVal.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) != 3 {
+		return 0
+	}
+	val, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || val <= 0 {
+		return 0
+	}
+	switch strings.ToUpper(m[2]) {
+	case "TB", "TIB":
+		return int64(val * 1024 * 1024 * 1024 * 1024)
+	case "GB", "GIB":
+		return int64(val * 1024 * 1024 * 1024)
+	case "MB", "MIB":
+		return int64(val * 1024 * 1024)
+	case "KB", "KIB":
+		return int64(val * 1024)
+	default:
+		return int64(val)
+	}
+}
+
+func formatBytes(n int64) string {
+	if n <= 0 {
+		return "-"
+	}
+	const (
+		kb = 1024.0
+		mb = kb * 1024
+		gb = mb * 1024
+		tb = gb * 1024
+	)
+	f := float64(n)
+	switch {
+	case f >= tb:
+		return fmt.Sprintf("%.2f TB", f/tb)
+	case f >= gb:
+		return fmt.Sprintf("%.2f GB", f/gb)
+	case f >= mb:
+		return fmt.Sprintf("%.1f MB", f/mb)
+	default:
+		return fmt.Sprintf("%.0f KB", f/kb)
+	}
+}
+
+func cleanDisplayTitle(subtitle, rawName, tid string) string {
+	s := strings.TrimSpace(subtitle)
+	if s != "" {
+		if idx := strings.Index(s, "|"); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+		if len([]rune(s)) > 20 {
+			if idx := strings.Index(s, " / "); idx > 0 {
+				first := strings.TrimSpace(s[:idx])
+				if first != "" {
+					s = first
+				}
+			}
+		}
+	}
+	if s == "" {
+		s = strings.TrimSpace(rawName)
+	}
+	if s == "" {
+		s = "种子 #" + tid
+	}
+	s = strings.NewReplacer("|", " ", "[", "【", "]", "】", "\r", " ", "\n", " ").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 26 {
+		s = strings.TrimSpace(string(runes[:25])) + "…"
+	}
+	return s
+}
+
+func parseRescueCandidates(pageHTML string) ([]rescueCandidate, string) {
+	var passkey string
+	if m := rePasskey.FindStringSubmatch(pageHTML); len(m) == 2 {
+		passkey = m[1]
+	}
+
+	var out []rescueCandidate
+	seen := map[string]bool{}
+
+	// 1. Primary: HanHan Tailwind card layout (`torrent-table-sub-info`)
+	if parts := strings.Split(pageHTML, "torrent-table-sub-info"); len(parts) > 1 {
+		for _, blk := range parts[1:] {
+			mn := reCardName.FindStringSubmatch(blk)
+			if len(mn) != 3 {
+				continue
+			}
+			tid := mn[1]
+			if seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			rawName := strings.TrimSpace(html.UnescapeString(mn[2]))
+			var sub string
+			if ms := reCardSub.FindStringSubmatch(blk); len(ms) == 2 {
+				sub = strings.TrimSpace(html.UnescapeString(ms[1]))
+			}
+			var sizeTxt string
+			if mz := reCardSize.FindStringSubmatch(blk); len(mz) == 2 {
+				sizeTxt = strings.TrimSpace(html.UnescapeString(mz[1]))
+			}
+			seeders := -1
+			if msd := reCardSeed.FindStringSubmatch(blk); len(msd) == 2 {
+				txt := strings.TrimSpace(reHTMLTags.ReplaceAllString(msd[1], ""))
+				if md := reDigits.FindStringSubmatch(txt); len(md) == 2 {
+					if v, err := strconv.Atoi(md[1]); err == nil {
+						seeders = v
+					}
+				}
+			}
+			out = append(out, rescueCandidate{
+				ID:          tid,
+				DisplayName: cleanDisplayTitle(sub, rawName, tid),
+				RawName:     rawName,
+				SizeText:    nonEmptyOr(sizeTxt, "-"),
+				SizeBytes:   parseSizeBytes(sizeTxt),
+				Seeders:     seeders,
+			})
+		}
+	}
+
+	// 2. Legacy fallback: classic NexusPHP anchor
+	if len(out) == 0 {
+		for _, m := range reRescueLink.FindAllStringSubmatch(pageHTML, -1) {
+			tid := m[1]
+			if seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			rawName := strings.TrimSpace(html.UnescapeString(m[2]))
+			out = append(out, rescueCandidate{
+				ID:          tid,
+				DisplayName: cleanDisplayTitle("", rawName, tid),
+				RawName:     rawName,
+				SizeText:    "-",
+				Seeders:     -1,
+			})
+		}
+	}
+	if len(out) == 0 {
+		for _, m := range reDownloadID.FindAllStringSubmatch(pageHTML, -1) {
+			tid := m[1]
+			if passkey == "" {
+				passkey = m[2]
+			}
+			if seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			out = append(out, rescueCandidate{
+				ID:          tid,
+				DisplayName: "种子 #" + tid,
+				SizeText:    "-",
+				Seeders:     -1,
+			})
+		}
+	}
+	return out, passkey
+}
+
+func (p *Plugin) fetchRescueCandidates(ctx context.Context, cli *http.Client, baseURL, ck, ua string, lo, hi, need int, doneIDs map[string]bool) (allCount int, eligible []rescueCandidate, passkey string, err error) {
+	seen := map[string]bool{}
+	for page := 0; page < 2; page++ {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/rescue.php?page=%d", baseURL, page), nil)
+		req.Header.Set("Cookie", ck)
+		req.Header.Set("User-Agent", ua)
+		resp, derr := cli.Do(req)
+		if derr != nil {
+			if page == 0 {
+				return 0, nil, "", fmt.Errorf("访问憨憨保种区失败: %w", derr)
+			}
+			break
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		pageHTML := string(bodyBytes)
+		if resp.StatusCode >= 400 || strings.Contains(strings.ToLower(pageHTML), "login.php") {
+			if page == 0 {
+				return 0, nil, "", fmt.Errorf("憨憨保种区返回 HTTP %d 或 Cookie 失效", resp.StatusCode)
+			}
+			break
+		}
+		items, pk := parseRescueCandidates(pageHTML)
+		if passkey == "" && pk != "" {
+			passkey = pk
+		}
+		allCount += len(items)
+		for _, it := range items {
+			if seen[it.ID] || (doneIDs != nil && doneIDs[it.ID]) {
+				continue
+			}
+			seen[it.ID] = true
+			if it.Seeders >= 0 && (it.Seeders < lo || it.Seeders > hi) {
+				continue
+			}
+			eligible = append(eligible, it)
+		}
+		if len(eligible) >= need || len(items) == 0 {
+			break
+		}
+	}
+	return allCount, eligible, passkey, nil
+}
+
+func buildRescueNotification(cfg Config, baseURL string, totalScanned, eligibleCount int, addedItems []rescueCandidate, preview bool) (string, string) {
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	dlLabel := "QB"
+	if strings.EqualFold(cfg.DownloaderType, "transmission") {
+		dlLabel = "TR"
+	}
+	title := "🛟 憨憨保种区救种完成"
+	if preview {
+		title = "🛟 憨憨保种区通知预览（未实际下发下载）"
+	}
+
+	if len(addedItems) == 0 {
+		lines := []string{
+			"🎯 成功救种：0 个",
+			fmt.Sprintf("🔍 符合做种：%d / %d 个", eligibleCount, totalScanned),
+			fmt.Sprintf("👥 做种范围：%s 人", nonEmptyOr(cfg.SeedingCount, "1-4")),
+			fmt.Sprintf("⬇️ 下载器：%s", dlLabel),
+			"📡 状态：本轮无新增可救种子",
+			fmt.Sprintf("⏰ 时间：%s", nowStr),
+		}
+		return title, strings.Join(lines, "\n")
+	}
+
+	var totalBytes int64
+	for _, it := range addedItems {
+		totalBytes += it.SizeBytes
+	}
+
+	var sb strings.Builder
+	sb.WriteString("| 🎯 成功救种 | 📦 新增体积 | 🔍 符合条件 |\n")
+	sb.WriteString("| --- | --- | --- |\n")
+	sb.WriteString(fmt.Sprintf("| **%d 个** | **%s** | %d / %d 个 |\n\n",
+		len(addedItems), formatBytes(totalBytes), eligibleCount, totalScanned))
+
+	sb.WriteString("| 种子名称 | 体积 | 做种 |\n")
+	sb.WriteString("| --- | --- | --- |\n")
+	for _, it := range addedItems {
+		detailURL := fmt.Sprintf("%s/details.php?id=%s", baseURL, it.ID)
+		seedStr := "-"
+		if it.Seeders >= 0 {
+			seedStr = strconv.Itoa(it.Seeders)
+		}
+		sb.WriteString(fmt.Sprintf("| [%s](%s) | %s | %s |\n",
+			it.DisplayName, detailURL, nonEmptyOr(it.SizeText, "-"), seedStr))
+	}
+	sb.WriteString(fmt.Sprintf("\n⏰ %s · 下载器 `%s` · 做种 `%s`", nowStr, dlLabel, nonEmptyOr(cfg.SeedingCount, "1-4")))
+	if strings.TrimSpace(cfg.CustomTag) != "" {
+		sb.WriteString(fmt.Sprintf(" · 标签 `%s`", strings.TrimSpace(cfg.CustomTag)))
+	}
+	return title, sb.String()
+}
+
+func (p *Plugin) resolveCookie(ctx context.Context, cfg Config) string {
+	ck := cfg.CustomCookie
+	if ck == "" && cfg.CookieCloudUUID != "" && cfg.CookieCloudPassword != "" {
+		cc := cookiecloud.NewClient(cfg.CookieCloudURL, cfg.CookieCloudUUID, cfg.CookieCloudPassword)
+		if c, err := cc.GetDomainCookieString(ctx, cfg.Domain); err == nil {
+			ck = c
+		}
+	}
+	return ck
+}
+
+func (p *Plugin) previewRescueNotify(ctx context.Context) (string, error) {
+	p.mu.RLock()
+	cfg := p.cfg
+	host := p.host
+	p.mu.RUnlock()
+
+	ck := p.resolveCookie(ctx, cfg)
+	if ck == "" {
+		return "", fmt.Errorf("未获取到憨憨站点 Cookie")
+	}
+	cli := &http.Client{Timeout: 25 * time.Second}
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	baseURL := "https://" + strings.TrimPrefix(strings.TrimPrefix(cfg.Domain, "https://"), "http://")
+	lo, hi := parseRange(cfg.SeedingCount)
+
+	totalScanned, eligible, _, err := p.fetchRescueCandidates(ctx, cli, baseURL, ck, ua, lo, hi, cfg.DownloadLimit, nil)
+	if err != nil {
+		return "", err
+	}
+	sample := eligible
+	if len(sample) > cfg.DownloadLimit {
+		sample = sample[:cfg.DownloadLimit]
+	}
+	title, body := buildRescueNotification(cfg, baseURL, totalScanned, len(eligible), sample, true)
+	if host != nil {
+		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+			MType: "站点",
+			Title: title,
+			Text:  body,
+		})
+	}
+	return fmt.Sprintf("预览通知已发送：扫描 %d 个，符合做种 %s 共 %d 个，展示 %d 条", totalScanned, cfg.SeedingCount, len(eligible), len(sample)), nil
 }
 
 func (p *Plugin) runRescue(ctx context.Context) (string, error) {
@@ -414,13 +747,7 @@ func (p *Plugin) runRescue(ctx context.Context) (string, error) {
 	}
 	p.mu.RUnlock()
 
-	ck := cfg.CustomCookie
-	if ck == "" && cfg.CookieCloudUUID != "" && cfg.CookieCloudPassword != "" {
-		cc := cookiecloud.NewClient(cfg.CookieCloudURL, cfg.CookieCloudUUID, cfg.CookieCloudPassword)
-		if c, err := cc.GetDomainCookieString(ctx, cfg.Domain); err == nil {
-			ck = c
-		}
-	}
+	ck := p.resolveCookie(ctx, cfg)
 	if ck == "" {
 		return "", fmt.Errorf("未获取到憨憨站点 Cookie")
 	}
@@ -437,67 +764,22 @@ func (p *Plugin) runRescue(ctx context.Context) (string, error) {
 	cli := &http.Client{Timeout: 25 * time.Second}
 	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	baseURL := "https://" + strings.TrimPrefix(strings.TrimPrefix(cfg.Domain, "https://"), "http://")
+	lo, hi := parseRange(cfg.SeedingCount)
 
-	// Fetch rescue page
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/rescue.php?page=0", nil)
-	req.Header.Set("Cookie", ck)
-	req.Header.Set("User-Agent", ua)
-	resp, err := cli.Do(req)
+	totalScanned, cands, autoPasskey, err := p.fetchRescueCandidates(ctx, cli, baseURL, ck, ua, lo, hi, cfg.DownloadLimit, doneIDs)
 	if err != nil {
-		return "", fmt.Errorf("访问憨憨保种区失败: %w", err)
+		return "", err
 	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
-	html := string(bodyBytes)
-	if resp.StatusCode >= 400 || strings.Contains(strings.ToLower(html), "login.php") {
-		return "", fmt.Errorf("憨憨保种区返回 HTTP %d 或 Cookie 失效", resp.StatusCode)
-	}
-
 	passkey := cfg.Passkey
 	if passkey == "" {
-		if m := rePasskey.FindStringSubmatch(html); len(m) == 2 {
-			passkey = m[1]
-		}
+		passkey = autoPasskey
 	}
 
-	// Collect candidate torrents
-	type cand struct {
-		ID    string
-		Title string
-	}
-	var cands []cand
-	seen := map[string]bool{}
-	for _, m := range reRescueLink.FindAllStringSubmatch(html, -1) {
-		tid := m[1]
-		if seen[tid] || doneIDs[tid] {
-			continue
-		}
-		seen[tid] = true
-		cands = append(cands, cand{ID: tid, Title: strings.TrimSpace(m[2])})
-	}
-	if len(cands) == 0 {
-		for _, m := range reDownloadID.FindAllStringSubmatch(html, -1) {
-			tid := m[1]
-			if passkey == "" {
-				passkey = m[2]
-			}
-			if seen[tid] || doneIDs[tid] {
-				continue
-			}
-			seen[tid] = true
-			cands = append(cands, cand{ID: tid, Title: "憨憨保种 #" + tid})
-		}
-	}
-
-	lo, hi := parseRange(cfg.SeedingCount)
-	_ = lo
-	_ = hi
-	added := 0
-	var addedTitles []string
+	var addedItems []rescueCandidate
 	tags := webui.SplitCSV(cfg.CustomTag)
 
 	for _, c := range cands {
-		if added >= cfg.DownloadLimit {
+		if len(addedItems) >= cfg.DownloadLimit {
 			break
 		}
 		dlURL := fmt.Sprintf("%s/download.php?id=%s", baseURL, c.ID)
@@ -523,27 +805,37 @@ func (p *Plugin) runRescue(ctx context.Context) (string, error) {
 			Tags:         tags,
 			ForceStart:   cfg.ForceResume,
 		}); aerr != nil {
-			p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), TorrentID: c.ID, Title: c.Title, Status: "失败: " + aerr.Error()})
+			p.record(ctx, HistoryItem{
+				Time:      time.Now().Format("2006-01-02 15:04:05"),
+				TorrentID: c.ID,
+				Title:     c.DisplayName,
+				Size:      c.SizeText,
+				Seeders:   c.Seeders,
+				Status:    "失败: " + aerr.Error(),
+			})
 			continue
 		}
-		added++
-		addedTitles = append(addedTitles, fmt.Sprintf("• [%s] %s", c.ID, c.Title))
-		p.record(ctx, HistoryItem{Time: time.Now().Format("2006-01-02 15:04:05"), TorrentID: c.ID, Title: c.Title, Status: "已下发"})
+		addedItems = append(addedItems, c)
+		p.record(ctx, HistoryItem{
+			Time:      time.Now().Format("2006-01-02 15:04:05"),
+			TorrentID: c.ID,
+			Title:     c.DisplayName,
+			Size:      c.SizeText,
+			Seeders:   c.Seeders,
+			Status:    "已下发",
+		})
 	}
 
 	p.mu.Lock()
 	p.lastRun = time.Now().Format("2006-01-02 15:04:05")
 	p.mu.Unlock()
 
-	msg := fmt.Sprintf("憨憨保种区巡检完成：候选 %d 个，成功救种 %d 个", len(cands), added)
-	if cfg.Notify && host != nil && (added > 0 || cfg.NotifyOnZero) {
-		body := "本轮无新增可救种子"
-		if len(addedTitles) > 0 {
-			body = strings.Join(addedTitles, "\n")
-		}
+	msg := fmt.Sprintf("憨憨保种区巡检完成：扫描 %d 个，符合做种 %d 个，成功救种 %d 个", totalScanned, len(cands), len(addedItems))
+	if cfg.Notify && host != nil && (len(addedItems) > 0 || cfg.NotifyOnZero) {
+		title, body := buildRescueNotification(cfg, baseURL, totalScanned, len(cands), addedItems, false)
 		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 			MType: "站点",
-			Title: msg,
+			Title: title,
 			Text:  body,
 		})
 	}
