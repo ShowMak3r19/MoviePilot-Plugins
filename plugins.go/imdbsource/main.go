@@ -80,6 +80,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.CronPlugin          = (*Plugin)(nil)
 	_ pluginsdk.RuntimeStatusPlugin = (*Plugin)(nil)
@@ -112,7 +113,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "ImdbSource",
 		StorageNamespace: "ImdbSource",
 		Name:             "IMDb源与探索",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "imdbsource",
 	}
 }
@@ -195,12 +196,21 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			if err := json.Unmarshal(req.Body, &body); err != nil {
 				return pluginsdk.Fail("无效 JSON")
 			}
-			_ = p.saveConfig(ctx, body)
+			if err := p.saveConfig(ctx, body); err != nil {
+				return pluginsdk.Fail("保存配置失败: " + err.Error())
+			}
+			p.mu.RLock()
+			m := p.configMapLocked()
+			p.mu.RUnlock()
+			return pluginsdk.OK(m, "配置已保存并生效")
 		}
 		p.mu.RLock()
 		m := p.configMapLocked()
 		p.mu.RUnlock()
 		return pluginsdk.OK(m)
+	case "/clear":
+		p.clearHistory(ctx)
+		return pluginsdk.OK(nil, "已清空运行记录")
 	default:
 		return pluginsdk.OK(map[string]any{"ok": true})
 	}
@@ -244,20 +254,32 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		webui.WriteOK(w, map[string]any{"message": msg}, msg)
 	case clean == "/clear" && r.Method == http.MethodPost:
-		p.mu.Lock()
-		p.items = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(r.Context(), kvCacheKey, []IMDbItem{})
-		}
-		webui.WriteOK(w, nil, "已清空缓存")
+		p.clearHistory(r.Context())
+		webui.WriteOK(w, nil, "已清空历史")
 	default:
 		webui.WriteErr(w, http.StatusNotFound, "未知路径")
 	}
 }
 
+func (p *Plugin) clearHistory(ctx context.Context) {
+		p.mu.Lock()
+		p.items = nil
+		host := p.host
+		p.mu.Unlock()
+		if host != nil {
+			_ = host.KVSet(ctx, kvCacheKey, []IMDbItem{})
+		}
+}
+
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	return p.buildPanelState().ToUISchema(), nil
+}
+
 func (p *Plugin) serveState(w http.ResponseWriter) {
+	webui.WriteOK(w, p.buildPanelState(), "ok")
+}
+
+func (p *Plugin) buildPanelState() webui.PanelState {
 	p.mu.RLock()
 	cfg := p.cfg
 	cfgMap := p.configMapLocked()
@@ -280,11 +302,11 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"category": it.Category,
 		})
 	}
-	webui.WriteOK(w, webui.PanelState{
+	return webui.PanelState{
 		PluginID: "ImdbSource",
 		Title:    "IMDb源与探索",
 		Subtitle: "对接 IMDb 官方 GraphQL 聚合热门榜单与兴趣专题（Anime/Documentary/Sitcom 等），支持实时刷新",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -308,7 +330,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "category", Label: "分类"},
 		},
 		History: rows,
-	}, "ok")
+	}
 }
 
 func (p *Plugin) queryGraphQL(ctx context.Context, first int, constraintExpr string) ([]IMDbItem, error) {

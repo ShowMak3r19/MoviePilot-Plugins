@@ -52,6 +52,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.RuntimeStatusPlugin = (*Plugin)(nil)
 )
@@ -82,7 +83,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "SaDiscoverSub",
 		StorageNamespace: "SaDiscoverSub",
 		Name:             "神医媒体订阅请求",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "sadiscoversub",
 	}
 }
@@ -153,10 +154,15 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			if err := json.Unmarshal(req.Body, &body); err != nil {
 				return pluginsdk.Fail("无效 JSON")
 			}
-			_ = p.saveConfig(ctx, body)
-			return pluginsdk.OK(p.getConfigMap())
+			if err := p.saveConfig(ctx, body); err != nil {
+				return pluginsdk.Fail("保存配置失败: " + err.Error())
+			}
+			return pluginsdk.OK(p.getConfigMap(), "配置已保存并生效")
 		}
 		return pluginsdk.OK(p.getConfigMap())
+	case "/clear":
+		p.clearHistory(ctx)
+		return pluginsdk.OK(nil, "已清空运行记录")
 	default:
 		return pluginsdk.OK(map[string]any{"ok": true})
 	}
@@ -199,14 +205,8 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		webui.WriteOK(w, p.getConfigMap(), "配置已保存")
 	case clean == "/clear" && r.Method == http.MethodPost:
-		p.mu.Lock()
-		p.history = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(r.Context(), kvHistoryKey, []HistoryItem{})
-		}
-		webui.WriteOK(w, nil, "已清空历史记录")
+		p.clearHistory(r.Context())
+		webui.WriteOK(w, nil, "已清空历史")
 	case clean == "/webhook" || clean == "/webhook/":
 		p.handleEmbyWebhook(w, r)
 	default:
@@ -214,7 +214,25 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (p *Plugin) clearHistory(ctx context.Context) {
+		p.mu.Lock()
+		p.history = nil
+		host := p.host
+		p.mu.Unlock()
+		if host != nil {
+			_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
+		}
+}
+
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	return p.buildPanelState().ToUISchema(), nil
+}
+
 func (p *Plugin) serveState(w http.ResponseWriter) {
+	webui.WriteOK(w, p.buildPanelState(), "ok")
+}
+
+func (p *Plugin) buildPanelState() webui.PanelState {
 	p.mu.RLock()
 	cfg := p.cfg
 	cfgMap := p.configMapLocked()
@@ -236,11 +254,11 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"detail": h.Detail,
 		})
 	}
-	webui.WriteOK(w, webui.PanelState{
+	return webui.PanelState{
 		PluginID: "SaDiscoverSub",
 		Title:    "神医媒体订阅请求",
 		Subtitle: "接收 Emby 神医探索频道 library.subscribe Webhook 并自动查重与创建订阅",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
 		Notice:   "Emby Webhook 地址配置为：http://<MP地址>:<端口>/api/v1/plugin/proxy/SaDiscoverSub/webhook?token=<API_TOKEN>\n事件勾选：library.subscribe（神医媒体订阅请求）",
@@ -263,7 +281,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "detail", Label: "详情"},
 		},
 		History: rows,
-	}, "ok")
+	}
 }
 
 type embyWebhookPayload struct {

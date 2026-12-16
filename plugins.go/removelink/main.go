@@ -63,6 +63,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.CronPlugin          = (*Plugin)(nil)
 	_ pluginsdk.RuntimeStatusPlugin = (*Plugin)(nil)
@@ -100,7 +101,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "RemoveLink",
 		StorageNamespace: "RemoveLink",
 		Name:             "清理媒体文件",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "removelink",
 	}
 }
@@ -199,12 +200,21 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			if err := json.Unmarshal(req.Body, &body); err != nil {
 				return pluginsdk.Fail("无效 JSON")
 			}
-			_ = p.saveConfig(ctx, body)
+			if err := p.saveConfig(ctx, body); err != nil {
+				return pluginsdk.Fail("保存配置失败: " + err.Error())
+			}
+			p.mu.RLock()
+			m := p.configMapLocked()
+			p.mu.RUnlock()
+			return pluginsdk.OK(m, "配置已保存并生效")
 		}
 		p.mu.RLock()
 		m := p.configMapLocked()
 		p.mu.RUnlock()
 		return pluginsdk.OK(m)
+	case "/clear":
+		p.clearHistory(ctx)
+		return pluginsdk.OK(nil, "已清空运行记录")
 	default:
 		return pluginsdk.OK(map[string]any{"ok": true})
 	}
@@ -250,20 +260,32 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		webui.WriteOK(w, map[string]any{"message": msg}, msg)
 	case clean == "/clear" && r.Method == http.MethodPost:
-		p.mu.Lock()
-		p.history = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(r.Context(), kvHistoryKey, []HistoryItem{})
-		}
+		p.clearHistory(r.Context())
 		webui.WriteOK(w, nil, "已清空历史")
 	default:
 		webui.WriteErr(w, http.StatusNotFound, "未知路径")
 	}
 }
 
+func (p *Plugin) clearHistory(ctx context.Context) {
+		p.mu.Lock()
+		p.history = nil
+		host := p.host
+		p.mu.Unlock()
+		if host != nil {
+			_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
+		}
+}
+
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	return p.buildPanelState().ToUISchema(), nil
+}
+
 func (p *Plugin) serveState(w http.ResponseWriter) {
+	webui.WriteOK(w, p.buildPanelState(), "ok")
+}
+
+func (p *Plugin) buildPanelState() webui.PanelState {
 	p.mu.RLock()
 	cfg := p.cfg
 	cfgMap := p.configMapLocked()
@@ -284,11 +306,11 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"status":  h.Status,
 		})
 	}
-	webui.WriteOK(w, webui.PanelState{
+	return webui.PanelState{
 		PluginID: "RemoveLink",
 		Title:    "清理媒体文件",
 		Subtitle: "跟踪监控目录硬链接 inode 映射，删除任一侧媒体文件时自动联动清理同 inode 硬链、刮削文件与下载种子",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -318,7 +340,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "status", Label: "状态"},
 		},
 		History: rows,
-	}, "ok")
+	}
 }
 
 func isMediaFile(name string) bool {

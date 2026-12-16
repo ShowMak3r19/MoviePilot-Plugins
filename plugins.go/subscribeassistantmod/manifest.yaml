@@ -3,12 +3,12 @@ runtime: binary
 id: SubscribeAssistantMod
 storage_namespace: SubscribeAssistantMod
 name: 订阅助手魔改版
-version: 1.0.1
+version: 1.1.0
 min_core_version: "1.0.0"
-description: 订阅全生命周期自动化管理：未开播剧集自动暂停/待定、开播自动恢复、下载中防重复暂挂、以及按元数据定时巡检洗版状态（移植自 InfinityPacer & Seed680）。
+description: 订阅待定与全生命周期保护：自动识别未完结/低集数/新开播剧集并锁高总集数防提前完结，保持运行态正常追更，完结后自动恢复真实集数（适配 MoviePilot-Neo-Go，移植自 InfinityPacer & Seed680）。
 author: ShowMak3r19 (port of InfinityPacer, Seed680)
 author_url: https://github.com/InfinityPacer/MoviePilot-Plugins
-label: 订阅,自动化,待定,洗版
+label: 订阅,自动化,待定,防完结
 order: 43
 auth_level: 1
 binary: subscribeassistantmod
@@ -23,8 +23,8 @@ permissions:
   - subscribe:read
   - subscribe:write
   - notify:send
-  - ui:esm
 events:
+  - subscribe.matched
   - download.added
   - transfer.complete
 resources:
@@ -34,11 +34,16 @@ http_proxy:
   max_body_mb: 8
   max_concurrency: 4
 cron_jobs:
+  - id: SubscribeAssistantFastCheck
+    name: 新订阅与下载待定快速巡检
+    expr: "*/10 * * * *"
+    action: /fast-check
+    description: 每 10 分钟快速检查新加入的剧集订阅、旧 P 态订阅与在途下载状态，及时启用待定保护
   - id: SubscribeAssistantMetaCheck
-    name: 订阅元数据与开播待定巡检
+    name: 订阅元数据与待定全量巡检
     expr: "0 */3 * * *"
     action: /run
-    description: 检查活跃/暂停订阅的开播时间与下载状态，自动切换暂停与恢复
+    description: 按周期全量复核 TMDB 完结状态与季集数，自动进入或解除待定保护
 sidebar_nav:
   - nav_key: main
     title: 订阅助手魔改版
@@ -47,6 +52,4 @@ sidebar_nav:
     permission: manage
     order: 43
 ui:
-  mode: hybrid
-  esm_entry: ui/panel.html
-  mount_protocol: iframe
+  mode: json_schema

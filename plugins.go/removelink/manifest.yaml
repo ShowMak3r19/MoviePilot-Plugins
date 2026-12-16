@@ -3,7 +3,7 @@ runtime: binary
 id: RemoveLink
 storage_namespace: RemoveLink
 name: 清理媒体文件
-version: 1.0.1
+version: 1.0.2
 min_core_version: "1.0.0"
 description: 监控本地硬链接与媒体库目录 inode 索引，当任一侧视频文件被删除时延迟联动清理同 inode 硬链、关联刮削文件（NFO/海报/字幕）及下载器种子（移植自 DzAvril/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of DzAvril)
@@ -20,7 +20,6 @@ permissions:
   - downloader:read
   - downloader:write
   - notify:send
-  - ui:esm
 resources:
   max_memory_mb: 256
 http_proxy:
@@ -41,6 +40,4 @@ sidebar_nav:
     permission: manage
     order: 51
 ui:
-  mode: hybrid
-  esm_entry: ui/panel.html
-  mount_protocol: iframe
+  mode: json_schema

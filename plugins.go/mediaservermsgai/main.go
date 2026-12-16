@@ -194,6 +194,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.RuntimeStatusPlugin = (*Plugin)(nil)
 )
@@ -240,7 +241,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "MediaServerMsgAI",
 		StorageNamespace: "mediaservermsgai",
 		Name:             "媒体库服务器通知AI版",
-		Version:          "1.0.3",
+		Version:          "1.0.4",
 		Binary:           "mediaservermsgai",
 	}
 }
@@ -355,17 +356,31 @@ func (p *Plugin) RuntimeStatus(_ context.Context) (bool, []pluginsdk.SidebarNavI
 }
 
 func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
-	if req.Action == "/config" && (req.Method == http.MethodPost || req.Method == http.MethodPut) {
-		var body map[string]any
-		if err := json.Unmarshal(req.Body, &body); err != nil {
-			return pluginsdk.Fail("无效 JSON")
+	switch req.Action {
+	case "/config":
+		if req.Method == http.MethodPost || req.Method == http.MethodPut {
+			var body map[string]any
+			if err := json.Unmarshal(req.Body, &body); err != nil {
+				return pluginsdk.Fail("无效 JSON")
+			}
+			if err := p.saveConfig(ctx, body); err != nil {
+				return pluginsdk.Fail("保存配置失败: " + err.Error())
+			}
+			p.mu.RLock()
+			m := p.configMapLocked()
+			p.mu.RUnlock()
+			return pluginsdk.OK(m, "配置已保存并生效")
 		}
-		_ = p.saveConfig(ctx, body)
+		p.mu.RLock()
+		m := p.configMapLocked()
+		p.mu.RUnlock()
+		return pluginsdk.OK(m)
+	case "/clear":
+		p.clearHistory(ctx)
+		return pluginsdk.OK(nil, "已清空运行记录")
+	default:
+		return pluginsdk.OK(map[string]any{"ok": true})
 	}
-	p.mu.RLock()
-	m := p.configMapLocked()
-	p.mu.RUnlock()
-	return pluginsdk.OK(m)
 }
 
 func (p *Plugin) saveConfig(ctx context.Context, body map[string]any) error {
@@ -399,13 +414,7 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		webui.WriteOK(w, nil, "配置已保存")
 	case clean == "/clear" && r.Method == http.MethodPost:
-		p.mu.Lock()
-		p.history = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(r.Context(), kvHistoryKey, []HistoryItem{})
-		}
+		p.clearHistory(r.Context())
 		webui.WriteOK(w, nil, "已清空历史")
 	case clean == "/webhook" || clean == "/webhook/":
 		p.handleWebhook(w, r)
@@ -414,7 +423,25 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (p *Plugin) clearHistory(ctx context.Context) {
+		p.mu.Lock()
+		p.history = nil
+		host := p.host
+		p.mu.Unlock()
+		if host != nil {
+			_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
+		}
+}
+
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	return p.buildPanelState().ToUISchema(), nil
+}
+
 func (p *Plugin) serveState(w http.ResponseWriter) {
+	webui.WriteOK(w, p.buildPanelState(), "ok")
+}
+
+func (p *Plugin) buildPanelState() webui.PanelState {
 	p.mu.RLock()
 	cfg := p.cfg
 	cfgMap := p.configMapLocked()
@@ -431,11 +458,11 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"detail": h.Detail,
 		})
 	}
-	webui.WriteOK(w, webui.PanelState{
+	return webui.PanelState{
 		PluginID: "MediaServerMsgAI",
 		Title:    "媒体库服务器通知AI版",
 		Subtitle: "接收 Emby Webhook，融合 Emby 详情与 TMDB 元数据，按原版清爽排版与剧集聚合推送通知",
-		Version:  "1.0.3",
+		Version:  "1.0.4",
 		Enabled:  cfg.Enabled,
 		CanRun:   false,
 		Notice:   "Emby Webhook 地址：http://<MP地址>:<端口>/api/v1/plugin/proxy/MediaServerMsgAI/webhook?token=<API_TOKEN>&source=Emby\n已配置 Emby 详情增强与 Telegram 标题超链接 Rich HTML 卡片渲染。",
@@ -467,7 +494,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "detail", Label: "内容摘要"},
 		},
 		History: rows,
-	}, "ok")
+	}
 }
 
 func (p *Plugin) handleWebhook(w http.ResponseWriter, r *http.Request) {

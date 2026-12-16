@@ -50,6 +50,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.EventPlugin         = (*Plugin)(nil)
 	_ pluginsdk.CronPlugin          = (*Plugin)(nil)
@@ -87,7 +88,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "FFprobeNamingSupplement",
 		StorageNamespace: "FFprobeNamingSupplement",
 		Name:             "ffprobe命名补充",
-		Version:          "1.0.1",
+		Version:          "1.0.2",
 		Binary:           "ffprobenamingsupplement",
 	}
 }
@@ -212,12 +213,21 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			if err := json.Unmarshal(req.Body, &body); err != nil {
 				return pluginsdk.Fail("无效 JSON")
 			}
-			_ = p.saveConfig(ctx, body)
+			if err := p.saveConfig(ctx, body); err != nil {
+				return pluginsdk.Fail("保存配置失败: " + err.Error())
+			}
+			p.mu.RLock()
+			m := p.configMapLocked()
+			p.mu.RUnlock()
+			return pluginsdk.OK(m, "配置已保存并生效")
 		}
 		p.mu.RLock()
 		m := p.configMapLocked()
 		p.mu.RUnlock()
 		return pluginsdk.OK(m)
+	case "/clear":
+		p.clearHistory(ctx)
+		return pluginsdk.OK(nil, "已清空运行记录")
 	default:
 		return pluginsdk.OK(map[string]any{"ok": true})
 	}
@@ -261,20 +271,32 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		webui.WriteOK(w, map[string]any{"message": msg}, msg)
 	case clean == "/clear" && r.Method == http.MethodPost:
-		p.mu.Lock()
-		p.history = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(r.Context(), kvHistoryKey, []HistoryItem{})
-		}
+		p.clearHistory(r.Context())
 		webui.WriteOK(w, nil, "已清空历史")
 	default:
 		webui.WriteErr(w, http.StatusNotFound, "未知路径")
 	}
 }
 
+func (p *Plugin) clearHistory(ctx context.Context) {
+		p.mu.Lock()
+		p.history = nil
+		host := p.host
+		p.mu.Unlock()
+		if host != nil {
+			_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
+		}
+}
+
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	return p.buildPanelState().ToUISchema(), nil
+}
+
 func (p *Plugin) serveState(w http.ResponseWriter) {
+	webui.WriteOK(w, p.buildPanelState(), "ok")
+}
+
+func (p *Plugin) buildPanelState() webui.PanelState {
 	p.mu.RLock()
 	cfg := p.cfg
 	cfgMap := p.configMapLocked()
@@ -292,11 +314,11 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			"status":   h.Status,
 		})
 	}
-	webui.WriteOK(w, webui.PanelState{
+	return webui.PanelState{
 		PluginID: "FFprobeNamingSupplement",
 		Title:    "ffprobe命名补充",
 		Subtitle: "监听整理完成事件，利用内置 ffprobe 为缺失规格的本地媒体文件补全分辨率/HDR/音视频编码标签",
-		Version:  "1.0.1",
+		Version:  "1.0.2",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -322,7 +344,7 @@ func (p *Plugin) serveState(w http.ResponseWriter) {
 			{Key: "status", Label: "状态"},
 		},
 		History: rows,
-	}, "ok")
+	}
 }
 
 func (p *Plugin) catchup(ctx context.Context) (string, error) {

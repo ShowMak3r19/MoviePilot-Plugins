@@ -1,5 +1,7 @@
 package webui
 
+import "github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+
 // StandardCommunityHTML returns a self-contained sandbox iframe UI for MoviePilot-Neo-Go
 // community plugins using the official mp-plugin-bridge v1 postMessage protocol.
 // Plugins expose /_proxy/state (GET), /_proxy/config (POST), /_proxy/run (POST), /_proxy/clear (POST).
@@ -299,18 +301,21 @@ type Column struct {
 	Label string `json:"label"`
 }
 
-// PanelState is returned by GET /_proxy/state.
+// PanelState is returned by GET /_proxy/state and converted into declarative pluginsdk.UISchema.
 type PanelState struct {
-	PluginID       string           `json:"plugin_id"`
-	Title          string           `json:"title"`
-	Subtitle       string           `json:"subtitle"`
-	Version        string           `json:"version"`
-	Enabled        bool             `json:"enabled"`
-	Notice         string           `json:"notice,omitempty"`
-	CanRun         bool             `json:"can_run"`
-	KPIs           []KPI            `json:"kpis,omitempty"`
-	Fields         []FieldSpec      `json:"fields"`
-	Config         map[string]any   `json:"config"`
-	HistoryColumns []Column         `json:"history_columns,omitempty"`
-	History        []map[string]any `json:"history,omitempty"`
+	PluginID       string                     `json:"plugin_id"`
+	Title          string                     `json:"title"`
+	Subtitle       string                     `json:"subtitle"`
+	Version        string                     `json:"version"`
+	Enabled        bool                       `json:"enabled"`
+	Notice         string                     `json:"notice,omitempty"`
+	CanRun         bool                       `json:"can_run"`
+	RunLabel       string                     `json:"run_label,omitempty"`
+	KPIs           []KPI                      `json:"kpis,omitempty"`
+	Fields         []FieldSpec                `json:"fields"`
+	Config         map[string]any             `json:"config"`
+	HistoryColumns []Column                   `json:"history_columns,omitempty"`
+	History        []map[string]any           `json:"history,omitempty"`
+	ExtraActions   []pluginsdk.UIActionButton `json:"-"`
+	ExtraTabs      []pluginsdk.UITab          `json:"-"`
 }

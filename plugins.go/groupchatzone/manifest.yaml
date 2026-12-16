@@ -3,7 +3,7 @@ runtime: binary
 id: GroupChatZone
 storage_namespace: GroupChatZone
 name: 群聊区
-version: 1.0.1
+version: 1.0.2
 min_core_version: "1.0.0"
 description: 定时执行 PT 站点群聊区喊话（如青蛙求上传）、解析反馈并自动领取青蛙每日 1000 蝌蚪福利，通过本地 CookieCloud 自动获取 Cookie（移植自 KoWming/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of KoWming)
@@ -18,7 +18,6 @@ permissions:
   - config:read
   - config:write
   - notify:send
-  - ui:esm
 resources:
   max_memory_mb: 256
 http_proxy:
@@ -39,6 +38,4 @@ sidebar_nav:
     permission: manage
     order: 47
 ui:
-  mode: hybrid
-  esm_entry: ui/panel.html
-  mount_protocol: iframe
+  mode: json_schema

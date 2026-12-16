@@ -3,7 +3,7 @@ runtime: binary
 id: SaDiscoverSub
 storage_namespace: SaDiscoverSub
 name: 神医媒体订阅请求
-version: 1.0.1
+version: 1.0.2
 min_core_version: "1.0.0"
 description: 接收 Emby 神医探索频道 library.subscribe Webhook，支持豆瓣转 TMDB 识别、季号解析、媒体库查重与自动建订（移植自 sjtuross/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of sjtuross)
@@ -23,7 +23,6 @@ permissions:
   - subscribe:read
   - subscribe:write
   - notify:send
-  - ui:esm
 resources:
   max_memory_mb: 256
 http_proxy:
@@ -38,6 +37,4 @@ sidebar_nav:
     permission: manage
     order: 40
 ui:
-  mode: hybrid
-  esm_entry: ui/panel.html
-  mount_protocol: iframe
+  mode: json_schema
