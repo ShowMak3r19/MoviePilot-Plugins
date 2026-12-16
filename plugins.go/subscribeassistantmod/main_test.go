@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -112,5 +113,138 @@ func TestPendingHelpers(t *testing.T) {
 	}
 	if got := targetStateForPending("N", true); got != "N" {
 		t.Fatalf("must keep N as N for initial search, got %q", got)
+	}
+}
+
+func TestBuildChangeNotifyRequestSingleCard(t *testing.T) {
+	now := time.Date(2026, 12, 16, 21, 15, 0, 0, time.Local)
+	cfg := Config{
+		AutoTVPendingDays:           14,
+		AutoTVPendingEpisodes:       41,
+		AutoUpdateTVPendingEpisodes: 99,
+	}
+
+	// Single show with backdrop, poster, and multi-line overview -> card format (no Markdown tables)
+	req := buildChangeNotifyRequest([]pendingChangeItem{
+		{
+			Name:          "好女无双",
+			Year:          "2026",
+			Season:        1,
+			TMDBID:        345806,
+			Icon:          "🛡️",
+			Action:        "进入待定保护",
+			TableAction:   "🛡️ 进入待定保护",
+			EpisodeChange: "1 → 99",
+			TableEpisode:  "1 → **99**",
+			Reason:        "TMDB 未完结且集数 1 ≤ 41",
+			Overview:      "第一行剧情简介。\n第二行剧情简介，讲述女主逆袭的故事。",
+			Backdrop:      "/backdrop_abc.jpg",
+			Poster:        "/poster_xyz.jpg",
+		},
+	}, 1, 0, 0, 54, cfg, now)
+
+	if req.MType != "订阅" {
+		t.Fatalf("unexpected MType: %q", req.MType)
+	}
+	if req.Title != "🛡️ 好女无双 (2026) S01 · 进入待定保护" {
+		t.Fatalf("unexpected Title: %q", req.Title)
+	}
+	if req.Image != "https://image.tmdb.org/t/p/w500/backdrop_abc.jpg" {
+		t.Fatalf("expected backdrop preferred, got %q", req.Image)
+	}
+	if req.Link != "https://www.themoviedb.org/tv/345806" {
+		t.Fatalf("unexpected Link: %q", req.Link)
+	}
+	if strings.Contains(req.Text, "| --- |") {
+		t.Fatalf("single-show notification must not use Markdown table: %s", req.Text)
+	}
+	for _, want := range []string{
+		"📡 状态：进入待定保护",
+		"🔢 集数：1 → 99",
+		"🔗 链接：[TMDB 详情](https://www.themoviedb.org/tv/345806)",
+		"📋 原因：TMDB 未完结且集数 1 ≤ 41",
+		"📝 简介：第一行剧情简介。 第二行剧情简介，讲述女主逆袭的故事。",
+		"⏰ 时间：2026-12-16 21:15:00",
+	} {
+		if !strings.Contains(req.Text, want) {
+			t.Fatalf("missing %q in single card text:\n%s", want, req.Text)
+		}
+	}
+
+	// Single show without backdrop -> falls back to poster; omits overview when empty
+	req2 := buildChangeNotifyRequest([]pendingChangeItem{
+		{
+			Name:          "请再好好活一次",
+			Year:          "2026-11-01",
+			Season:        1,
+			TMDBID:        99999,
+			Icon:          "✅",
+			Action:        "解除待定恢复",
+			TableAction:   "✅ 解除待定",
+			EpisodeChange: "99 → 30",
+			TableEpisode:  "99 → **30**",
+			Reason:        "TMDB 第 30 集已标记 finale 大结局（共 30 集）",
+			Backdrop:      "",
+			Poster:        "https://image.tmdb.org/t/p/w500/poster_only.jpg",
+		},
+	}, 0, 0, 1, 52, cfg, now)
+
+	if req2.Image != "https://image.tmdb.org/t/p/w500/poster_only.jpg" {
+		t.Fatalf("expected poster fallback, got %q", req2.Image)
+	}
+	if req2.Title != "✅ 请再好好活一次 (2026) S01 · 解除待定恢复" {
+		t.Fatalf("unexpected release Title: %q", req2.Title)
+	}
+	if strings.Contains(req2.Text, "📝 简介：") {
+		t.Fatalf("empty overview should be omitted:\n%s", req2.Text)
+	}
+}
+
+func TestBuildChangeNotifyRequestMultiTable(t *testing.T) {
+	now := time.Date(2026, 12, 16, 21, 15, 0, 0, time.Local)
+	cfg := Config{
+		AutoTVPendingDays:           14,
+		AutoTVPendingEpisodes:       41,
+		AutoUpdateTVPendingEpisodes: 99,
+	}
+
+	req := buildChangeNotifyRequest([]pendingChangeItem{
+		{
+			Name:         "剧集A",
+			Season:       1,
+			TMDBID:       1001,
+			Icon:         "🛡️",
+			Action:       "进入待定保护",
+			TableAction:  "🛡️ 进入待定保护",
+			TableEpisode: "1 → **99**",
+			Reason:       "TMDB 未完结且集数 1 ≤ 41",
+		},
+		{
+			Name:         "剧集B",
+			Season:       2,
+			TMDBID:       1002,
+			Icon:         "✅",
+			Action:       "解除待定恢复",
+			TableAction:  "✅ 解除待定",
+			TableEpisode: "99 → **24**",
+			Reason:       "TMDB 剧集状态为 Ended（已完结，共 24 集）",
+		},
+	}, 1, 0, 1, 53, cfg, now)
+
+	if req.Title != "🛡️ 订阅助手：待定状态变更（共 2 项）" {
+		t.Fatalf("unexpected multi Title: %q", req.Title)
+	}
+	if req.Image != "" || req.Link != "" {
+		t.Fatalf("multi table notify should not set single Image/Link, got image=%q link=%q", req.Image, req.Link)
+	}
+	if !strings.Contains(req.Text, "| 🛡️ 新增待定 | 🔄 旧P修复 | ✅ 解除待定 | 📌 当前待定 |") {
+		t.Fatalf("missing summary table header:\n%s", req.Text)
+	}
+	if !strings.Contains(req.Text, "| 剧集 | 状态变更 | 总集数 | 原因 |") {
+		t.Fatalf("missing detail table header:\n%s", req.Text)
+	}
+	if !strings.Contains(req.Text, "[剧集A S01](https://www.themoviedb.org/tv/1001)") ||
+		!strings.Contains(req.Text, "[剧集B S02](https://www.themoviedb.org/tv/1002)") {
+		t.Fatalf("missing show links in multi table:\n%s", req.Text)
 	}
 }

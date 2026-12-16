@@ -21,14 +21,15 @@ import (
 )
 
 const (
-	pluginVersion     = "1.1.1"
-	kvHistoryKey      = "history"
-	kvPendingTasksKey = "pending_tasks"
-	maxHistory        = 200
-	pendingTagPrefix  = "[待定]"
-	defaultTMDBAPIKey = "db55323b8d3e4154498498a75642b381"
-	defaultTMDBDomain = "api.themoviedb.org"
-	defaultMPAPIURL   = "http://127.0.0.1:13000"
+	pluginVersion         = "1.1.2"
+	kvHistoryKey          = "history"
+	kvPendingTasksKey     = "pending_tasks"
+	maxHistory            = 200
+	maxNotifyOverviewLen  = 200
+	pendingTagPrefix      = "[待定]"
+	defaultTMDBAPIKey     = "db55323b8d3e4154498498a75642b381"
+	defaultTMDBDomain     = "api.themoviedb.org"
+	defaultMPAPIURL       = "http://127.0.0.1:13000"
 )
 
 type Config struct {
@@ -79,6 +80,9 @@ type tmdbTVDetail struct {
 	Name             string           `json:"name"`
 	Status           string           `json:"status"`
 	FirstAirDate     string           `json:"first_air_date"`
+	Overview         string           `json:"overview"`
+	PosterPath       string           `json:"poster_path"`
+	BackdropPath     string           `json:"backdrop_path"`
 	NumberOfEpisodes int              `json:"number_of_episodes"`
 	Seasons          []tmdbSeasonInfo `json:"seasons"`
 }
@@ -87,6 +91,8 @@ type tmdbSeasonInfo struct {
 	SeasonNumber int    `json:"season_number"`
 	AirDate      string `json:"air_date"`
 	EpisodeCount int    `json:"episode_count"`
+	Overview     string `json:"overview"`
+	PosterPath   string `json:"poster_path"`
 }
 
 type tmdbSeasonEpisodesResp struct {
@@ -102,9 +108,13 @@ type tmdbEpisodeInfo struct {
 type mpSubscribeDetail struct {
 	ID           int64          `json:"id"`
 	Name         string         `json:"name"`
+	Year         string         `json:"year"`
 	Type         string         `json:"type"`
 	TMDBID       int            `json:"tmdbid"`
 	Season       int            `json:"season"`
+	Poster       string         `json:"poster"`
+	Backdrop     string         `json:"backdrop"`
+	Description  string         `json:"description"`
 	State        string         `json:"state"`
 	TotalEpisode int            `json:"total_episode"`
 	StartEpisode int            `json:"start_episode"`
@@ -120,8 +130,28 @@ type tvPendingEval struct {
 	TVPending    bool
 	EpisodeCount int
 	AirDate      string
+	Year         string
 	Status       string
+	Overview     string
+	PosterPath   string
+	BackdropPath string
 	Reason       string
+}
+
+type pendingChangeItem struct {
+	Name          string
+	Year          string
+	Season        int
+	TMDBID        int
+	Icon          string
+	Action        string
+	TableAction   string
+	EpisodeChange string
+	TableEpisode  string
+	Reason        string
+	Overview      string
+	Backdrop      string
+	Poster        string
 }
 
 type Plugin struct {
@@ -777,7 +807,7 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	legacyFixedCount := 0
 	skippedCached := 0
 	errCount := 0
-	var changeRows [][]string
+	var changes []pendingChangeItem
 
 	for _, s := range subs {
 		if onlySubID > 0 && s.ID != onlySubID {
@@ -927,8 +957,10 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 
 			if changed {
 				action := "进入待定保护"
+				icon := "🛡️"
 				if wasLegacyP {
 					action = "旧P转R并待定保护"
+					icon = "🔄"
 					legacyFixedCount++
 				} else {
 					enteredCount++
@@ -941,12 +973,20 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 					Action: action,
 					Reason: detailMsg,
 				})
-				titleLink := webui.MDLink(formatSubLabel(detail.Name, season), tmdbTVURL(tmdbID), 22)
-				changeRows = append(changeRows, []string{
-					titleLink,
-					fmt.Sprintf("🛡️ %s", action),
-					fmt.Sprintf("%d → **%d**", detail.TotalEpisode, targetTotal),
-					webui.MDCell(reasonText, 32),
+				changes = append(changes, pendingChangeItem{
+					Name:          detail.Name,
+					Year:          firstNonEmpty(detail.Year, eval.Year),
+					Season:        season,
+					TMDBID:        tmdbID,
+					Icon:          icon,
+					Action:        action,
+					TableAction:   fmt.Sprintf("🛡️ %s", action),
+					EpisodeChange: fmt.Sprintf("%d → %d", detail.TotalEpisode, targetTotal),
+					TableEpisode:  fmt.Sprintf("%d → **%d**", detail.TotalEpisode, targetTotal),
+					Reason:        reasonText,
+					Overview:      firstNonEmpty(detail.Description, eval.Overview),
+					Backdrop:      firstNonEmpty(detail.Backdrop, eval.BackdropPath),
+					Poster:        firstNonEmpty(detail.Poster, eval.PosterPath),
 				})
 			}
 		} else {
@@ -984,16 +1024,26 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 						Action: "解除待定恢复",
 						Reason: detailMsg,
 					})
-					titleLink := webui.MDLink(formatSubLabel(detail.Name, season), tmdbTVURL(tmdbID), 22)
-					epChange := fmt.Sprintf("%d → **%d**", detail.TotalEpisode, restoreTotal)
+					epChange := fmt.Sprintf("%d → %d", detail.TotalEpisode, restoreTotal)
+					tableEpChange := fmt.Sprintf("%d → **%d**", detail.TotalEpisode, restoreTotal)
 					if restoreTotal <= 0 {
 						epChange = fmt.Sprintf("%d（保持）", detail.TotalEpisode)
+						tableEpChange = epChange
 					}
-					changeRows = append(changeRows, []string{
-						titleLink,
-						"✅ 解除待定",
-						epChange,
-						webui.MDCell(relReason, 32),
+					changes = append(changes, pendingChangeItem{
+						Name:          detail.Name,
+						Year:          firstNonEmpty(detail.Year, eval.Year),
+						Season:        season,
+						TMDBID:        tmdbID,
+						Icon:          "✅",
+						Action:        "解除待定恢复",
+						TableAction:   "✅ 解除待定",
+						EpisodeChange: epChange,
+						TableEpisode:  tableEpChange,
+						Reason:        relReason,
+						Overview:      firstNonEmpty(detail.Description, eval.Overview),
+						Backdrop:      firstNonEmpty(detail.Backdrop, eval.BackdropPath),
+						Poster:        firstNonEmpty(detail.Poster, eval.PosterPath),
 					})
 				}
 			}
@@ -1046,36 +1096,19 @@ func (p *Plugin) runCheck(ctx context.Context, forceAll bool, onlySubID int64) (
 	p.lastSummary = summary
 	p.mu.Unlock()
 
-	if cfg.Notify && len(changeRows) > 0 {
-		var sb strings.Builder
-		sb.WriteString(webui.MDTable(
-			[]string{"🛡️ 新增待定", "🔄 旧P修复", "✅ 解除待定", "📌 当前待定"},
-			[][]string{{
-				fmt.Sprintf("**%d 部**", enteredCount),
-				fmt.Sprintf("**%d 部**", legacyFixedCount),
-				fmt.Sprintf("**%d 部**", releasedCount),
-				fmt.Sprintf("**%d 部**", activePendingCount),
-			}},
-		))
-		sb.WriteString("\n")
-		displayRows := changeRows
-		if len(displayRows) > 20 {
-			displayRows = displayRows[:20]
+	if cfg.Notify && len(changes) > 0 {
+		// For a single-show card notification, enrich missing cover/overview/year from host TMDB metadata if needed
+		if len(changes) == 1 && changes[0].TMDBID > 0 &&
+			(strings.TrimSpace(changes[0].Backdrop) == "" || strings.TrimSpace(changes[0].Overview) == "" || strings.TrimSpace(changes[0].Year) == "") {
+			if meta, merr := host.GetTMDBMetadata(ctx, "tv", changes[0].TMDBID, "zh-CN"); merr == nil && meta != nil && meta.TMDBID > 0 {
+				changes[0].Year = firstNonEmpty(changes[0].Year, meta.Year)
+				changes[0].Overview = firstNonEmpty(changes[0].Overview, meta.Overview)
+				changes[0].Backdrop = firstNonEmpty(changes[0].Backdrop, meta.BackdropPath)
+				changes[0].Poster = firstNonEmpty(changes[0].Poster, meta.PosterPath)
+			}
 		}
-		sb.WriteString(webui.MDTable(
-			[]string{"剧集", "状态变更", "总集数", "原因"},
-			displayRows,
-		))
-		if len(changeRows) > 20 {
-			sb.WriteString(fmt.Sprintf("\n另有 **%d** 条变更未展开，请前往插件「待定清单 / 运行记录」查看。", len(changeRows)-20))
-		}
-		sb.WriteString(fmt.Sprintf("\n⏰ %s · 规则 `≤%d集 / %d天 → %d集`",
-			now.Format("2006-01-02 15:04:05"), cfg.AutoTVPendingEpisodes, cfg.AutoTVPendingDays, cfg.AutoUpdateTVPendingEpisodes))
-		_, _ = host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
-			MType: "订阅",
-			Title: fmt.Sprintf("🛡️ 订阅助手：待定状态变更（共 %d 项）", len(changeRows)),
-			Text:  sb.String(),
-		})
+		notifyReq := buildChangeNotifyRequest(changes, enteredCount, legacyFixedCount, releasedCount, activePendingCount, cfg, now)
+		_, _ = host.SendMessage(ctx, notifyReq)
 	}
 
 	return summary, nil
@@ -1178,6 +1211,10 @@ func evaluateTVPendingPure(detail *tmdbTVDetail, episodes []tmdbEpisodeInfo, sea
 	}
 	res.TMDBFound = true
 	res.Status = strings.TrimSpace(detail.Status)
+	res.Overview = strings.TrimSpace(detail.Overview)
+	res.PosterPath = strings.TrimSpace(detail.PosterPath)
+	res.BackdropPath = strings.TrimSpace(detail.BackdropPath)
+	res.Year = extractYear(detail.FirstAirDate)
 
 	if season <= 0 {
 		season = 1
@@ -1191,6 +1228,12 @@ func evaluateTVPendingPure(detail *tmdbTVDetail, episodes []tmdbEpisodeInfo, sea
 			seasonFound = true
 			seasonAirDate = strings.TrimSpace(sn.AirDate)
 			epCount = sn.EpisodeCount
+			if ov := strings.TrimSpace(sn.Overview); ov != "" {
+				res.Overview = ov
+			}
+			if ps := strings.TrimSpace(sn.PosterPath); ps != "" {
+				res.PosterPath = ps
+			}
 			break
 		}
 	}
@@ -1212,6 +1255,9 @@ func evaluateTVPendingPure(detail *tmdbTVDetail, episodes []tmdbEpisodeInfo, sea
 		}
 	}
 	res.AirDate = seasonAirDate
+	if res.Year == "" {
+		res.Year = extractYear(seasonAirDate)
+	}
 	res.EpisodeCount = epCount
 
 	// 1. Check completion status (Ended / Canceled / episode_type == "finale")
@@ -1275,17 +1321,25 @@ func (p *Plugin) evaluateTVPending(ctx context.Context, host *pluginsdk.HostClie
 		return tvPendingEval{TMDBFound: false}
 	}
 	fallbackDetail := &tmdbTVDetail{
-		ID:   meta.TMDBID,
-		Name: meta.Title,
+		ID:           meta.TMDBID,
+		Name:         meta.Title,
+		FirstAirDate: meta.Year,
+		Overview:     meta.Overview,
+		PosterPath:   meta.PosterPath,
+		BackdropPath: meta.BackdropPath,
 	}
 	for _, sm := range meta.Seasons {
 		sn := webui.AsInt(sm, "season_number", 0)
 		ec := webui.AsInt(sm, "episode_count", 0)
 		ad := strings.TrimSpace(webui.AsString(sm, "air_date", ""))
+		ov := strings.TrimSpace(webui.AsString(sm, "overview", ""))
+		ps := strings.TrimSpace(webui.AsString(sm, "poster_path", ""))
 		fallbackDetail.Seasons = append(fallbackDetail.Seasons, tmdbSeasonInfo{
 			SeasonNumber: sn,
 			AirDate:      ad,
 			EpisodeCount: ec,
+			Overview:     ov,
+			PosterPath:   ps,
 		})
 	}
 	localEps, _ := p.fetchLocalTMDBSeasonEpisodes(ctx, cfg, tmdbID, season)
@@ -1777,6 +1831,147 @@ func formatSubLabel(name string, season int) string {
 		return fmt.Sprintf("%s S%02d", name, season)
 	}
 	return name
+}
+
+func formatTitleYearSeason(name, year string, season int) string {
+	n := strings.TrimSpace(name)
+	y := extractYear(year)
+	if y != "" && !strings.Contains(n, "("+y+")") && !strings.Contains(n, "（"+y+"）") {
+		n = fmt.Sprintf("%s (%s)", n, y)
+	}
+	if season > 0 {
+		return fmt.Sprintf("%s S%02d", n, season)
+	}
+	return n
+}
+
+func extractYear(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 4 {
+		prefix := s[:4]
+		if _, err := strconv.Atoi(prefix); err == nil {
+			return prefix
+		}
+	}
+	return ""
+}
+
+func normalizeTMDBImage(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		return s
+	}
+	if strings.HasPrefix(s, "/") {
+		return "https://image.tmdb.org/t/p/w500" + s
+	}
+	return "https://image.tmdb.org/t/p/w500/" + s
+}
+
+func cleanOverviewForNotify(raw string, maxRunes int) string {
+	cleaned := strings.Join(strings.Fields(strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")), " ")
+	if cleaned == "" {
+		return ""
+	}
+	if maxRunes > 0 {
+		rs := []rune(cleaned)
+		if len(rs) > maxRunes {
+			return strings.TrimSpace(string(rs[:maxRunes])) + "…"
+		}
+	}
+	return cleaned
+}
+
+func buildChangeNotifyRequest(
+	changes []pendingChangeItem,
+	enteredCount, legacyFixedCount, releasedCount, activePendingCount int,
+	cfg Config,
+	now time.Time,
+) pluginsdk.NotifyMessageRequest {
+	// Single-show state transition: render a concise media card with backdrop/poster + overview
+	// (matching MP-Go subscribeAdded style) instead of the multi-show summary table.
+	if len(changes) == 1 {
+		c := changes[0]
+		icon := nonEmptyOr(c.Icon, "🛡️")
+		title := fmt.Sprintf("%s %s · %s", icon, formatTitleYearSeason(c.Name, c.Year, c.Season), c.Action)
+		link := tmdbTVURL(c.TMDBID)
+		image := normalizeTMDBImage(firstNonEmpty(c.Backdrop, c.Poster))
+
+		lines := []string{
+			fmt.Sprintf("📡 状态：%s", c.Action),
+			fmt.Sprintf("🔢 集数：%s", c.EpisodeChange),
+		}
+		if link != "" {
+			lines = append(lines, fmt.Sprintf("🔗 链接：[TMDB 详情](%s)", link))
+		}
+		if reason := strings.Join(strings.Fields(strings.TrimSpace(c.Reason)), " "); reason != "" {
+			lines = append(lines, fmt.Sprintf("📋 原因：%s", reason))
+		}
+		if ov := cleanOverviewForNotify(c.Overview, maxNotifyOverviewLen); ov != "" {
+			lines = append(lines, fmt.Sprintf("📝 简介：%s", ov))
+		}
+		lines = append(lines, fmt.Sprintf("⏰ 时间：%s", now.Format("2006-01-02 15:04:05")))
+
+		return pluginsdk.NotifyMessageRequest{
+			MType: "订阅",
+			Title: title,
+			Text:  strings.Join(lines, "\n"),
+			Image: image,
+			Link:  link,
+		}
+	}
+
+	// Multiple shows changed together: keep the compact dual Markdown table summary.
+	var sb strings.Builder
+	sb.WriteString(webui.MDTable(
+		[]string{"🛡️ 新增待定", "🔄 旧P修复", "✅ 解除待定", "📌 当前待定"},
+		[][]string{{
+			fmt.Sprintf("**%d 部**", enteredCount),
+			fmt.Sprintf("**%d 部**", legacyFixedCount),
+			fmt.Sprintf("**%d 部**", releasedCount),
+			fmt.Sprintf("**%d 部**", activePendingCount),
+		}},
+	))
+	sb.WriteString("\n")
+	displayItems := changes
+	if len(displayItems) > 20 {
+		displayItems = displayItems[:20]
+	}
+	displayRows := make([][]string, 0, len(displayItems))
+	for _, c := range displayItems {
+		titleLink := webui.MDLink(formatSubLabel(c.Name, c.Season), tmdbTVURL(c.TMDBID), 22)
+		displayRows = append(displayRows, []string{
+			titleLink,
+			c.TableAction,
+			c.TableEpisode,
+			webui.MDCell(c.Reason, 32),
+		})
+	}
+	sb.WriteString(webui.MDTable(
+		[]string{"剧集", "状态变更", "总集数", "原因"},
+		displayRows,
+	))
+	if len(changes) > 20 {
+		sb.WriteString(fmt.Sprintf("\n另有 **%d** 条变更未展开，请前往插件「待定清单 / 运行记录」查看。", len(changes)-20))
+	}
+	sb.WriteString(fmt.Sprintf("\n⏰ %s · 规则 `≤%d集 / %d天 → %d集`",
+		now.Format("2006-01-02 15:04:05"), cfg.AutoTVPendingEpisodes, cfg.AutoTVPendingDays, cfg.AutoUpdateTVPendingEpisodes))
+	return pluginsdk.NotifyMessageRequest{
+		MType: "订阅",
+		Title: fmt.Sprintf("🛡️ 订阅助手：待定状态变更（共 %d 项）", len(changes)),
+		Text:  sb.String(),
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func resolveMPAPIToken(cfg Config) string {

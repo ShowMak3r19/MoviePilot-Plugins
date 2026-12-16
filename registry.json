@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T11:17:04Z",
+  "updated_at": "2026-12-16T13:16:16Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -381,7 +381,7 @@
     {
       "id": "SubscribeAssistantMod",
       "name": "订阅助手魔改版",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "api_version": 1,
       "runtime": "binary",
       "description": "订阅待定与全生命周期保护：自动识别未完结/低集数/新开播剧集并锁高总集数防提前完结，保持运行态正常追更，完结后自动恢复真实集数（适配 MoviePilot-Neo-Go，移植自 InfinityPacer \u0026 Seed680）。",
@@ -404,14 +404,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SubscribeAssistantMod-1.1.1-linux-amd64.tar.gz",
-          "sha256": "8682bfd2bb0369a3d63f25aec014e49c91389000feae4f9fd97f96ccd6e875aa",
-          "size": 3495448
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.9/SubscribeAssistantMod-1.1.2-linux-amd64.tar.gz",
+          "sha256": "774acbd9b5071a1ca4230fa63043a35393c3831e531cc02fb6e349d098495a6a",
+          "size": 3502416
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/SubscribeAssistantMod-1.1.1-linux-arm64.tar.gz",
-          "sha256": "53e3c34496a610a5b2c1df13cbc2adf98dca86988ac2b078230921cc8aa9c4bf",
-          "size": 3151127
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.9/SubscribeAssistantMod-1.1.2-linux-arm64.tar.gz",
+          "sha256": "4db4d153f933719d33fc0a08c97be8708689bcbe854f63c34685eb4c66ff5913",
+          "size": 3157619
         }
       }
     },
