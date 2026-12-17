@@ -999,14 +999,33 @@ func (p *Plugin) exitPendingWithNotify(ctx context.Context, cfg Config, sub *Sub
 }
 
 func (p *Plugin) enterPendingWithNotify(ctx context.Context, cfg Config, sub *SubscribeRecord, mi *MediaInfo, source, reason string, tmdbEps int, airDate string, unindexed bool) (bool, error) {
+	alreadyTagged := sub != nil && (hasPendingNoteTag(sub.UserNote) || (isManualTotalEpisode(sub) && cfg.PendingLockEpisodes > 0 && sub.TotalEpisode == cfg.PendingLockEpisodes))
+	var preLockTotal int
+	if sub != nil {
+		preLockTotal = sub.TotalEpisode
+	}
 	changed, err := p.markPendingActive(ctx, cfg, sub, source, reason, tmdbEps, airDate, unindexed)
 	if err != nil {
 		return false, err
 	}
 	if changed {
-		p.recordAudit(ctx, "订阅待定", formatSubscribe(sub), "进入待定("+source+")", reason)
-		if cfg.Notify && (source == PendingSourceJudge || source == PendingSourceGuard) {
-			p.notifyPendingChange(ctx, sub, mi, source, reason, true)
+		if alreadyTagged {
+			p.recordAudit(ctx, "订阅待定", formatSubscribe(sub), "接管待定("+source+")", reason)
+		} else {
+			p.recordAudit(ctx, "订阅待定", formatSubscribe(sub), "进入待定("+source+")", reason)
+			if cfg.Notify && (source == PendingSourceJudge || source == PendingSourceGuard) {
+				notifySub := sub
+				if sub != nil {
+					cp := *sub
+					if tmdbEps > 0 {
+						cp.TotalEpisode = tmdbEps
+					} else if preLockTotal > 0 {
+						cp.TotalEpisode = preLockTotal
+					}
+					notifySub = &cp
+				}
+				p.notifyPendingChange(ctx, notifySub, mi, source, reason, true)
+			}
 		}
 	}
 	return changed, nil
@@ -1222,6 +1241,11 @@ func (p *Plugin) handleMetaCheckSubscription(ctx context.Context, cfg Config, su
 			clearReleaseToken(ctx, p.store, sub.ID)
 			return LifecycleResult{Changed: true, Stopped: true, State: "R", Reason: "reconcile_orphan"}
 		}
+	}
+
+	// Fast path: skip movies & full best-version when pause_enhanced_enabled is off (avoids hundreds of unneeded TMDB calls)
+	if !cfg.PauseEnhancedEnabled && (!isTVSub(sub) || isFullBestVersionSub(sub)) {
+		return LifecycleResult{}
 	}
 
 	// 4. Resolve MediaInfo & Episodes

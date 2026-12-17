@@ -894,3 +894,121 @@ func TestPostDownloadInterceptionAndLegacyTakeoverAndNoDownloadReset(t *testing.
 		t.Fatalf("reset must NOT restore external pause, got %s", mock.subs[73].State)
 	}
 }
+
+func TestConcurrentMetaCheckAndSilentTakeover(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	p, mock := newTestPlugin(now)
+	ctx := context.Background()
+	p.cfg.Notify = true
+	p.cfg.PauseEnhancedEnabled = false
+	p.cfg.AutoTVPendingEpisodes = 41
+	p.cfg.AutoTVPendingDays = 14
+	p.cfg.PendingLockEpisodes = 99
+
+	// Track which subscription IDs hit FetchMediaInfo
+	fetchedIDs := map[int64]int{}
+	var fetchMu sync.Mutex
+	origAPI := mock
+	spy := &spyFetchHostAPI{
+		mockHostAPI: origAPI,
+		onFetch: func(id int64) {
+			fetchMu.Lock()
+			fetchedIDs[id]++
+			fetchMu.Unlock()
+		},
+	}
+	p.api = spy
+
+	// 1. Active movies & full-BV TV should be fast-skipped (zero FetchMediaInfo calls)
+	mock.subs[101] = &SubscribeRecord{ID: 101, Name: "电影A", Type: MediaTypeMovie, TMDBID: 1001, State: "R"}
+	mock.subs[102] = &SubscribeRecord{ID: 102, Name: "全集洗版剧", Type: MediaTypeTV, TMDBID: 1002, Season: intPtr(1), BestVersion: true, BestVersionFull: true, State: "R"}
+	// 2. Externally paused movie should still be adopted without calling TMDB
+	mock.subs[103] = &SubscribeRecord{ID: 103, Name: "手动暂停电影", Type: MediaTypeMovie, TMDBID: 1003, State: "S"}
+
+	// 3. Already-tagged [待定] ongoing TV shows -> silent takeover (0 notifications)
+	for i := int64(201); i <= 206; i++ {
+		mock.subs[i] = &SubscribeRecord{
+			ID: i, Name: "存量待定剧" + strconvI(int(i)), Type: MediaTypeTV, TMDBID: int(2000 + i),
+			Season: intPtr(1), TotalEpisode: 99, State: "R", UserNote: "[待定] 旧备注",
+			Note: map[string]any{"manual_total_episode": true},
+		}
+		mock.mediaInfos[i] = &MediaInfo{
+			Type: MediaTypeTV, MediaSource: "themoviedb", MediaID: strconvI(int(2000 + i)),
+			TMDBID: int(2000 + i), Status: "Returning Series", TMDBFound: true,
+		}
+		mock.tmdbEpisodes[strconvI(int(2000+i))+":1:"] = []TMDBEpisode{
+			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-24"},
+		}
+	}
+
+	// 4. Brand-new untagged ongoing TV show -> enters pending AND sends 1 notification
+	mock.subs[301] = &SubscribeRecord{
+		ID: 301, Name: "新开播热剧", Type: MediaTypeTV, TMDBID: 3001,
+		Season: intPtr(1), TotalEpisode: 12, State: "R",
+	}
+	mock.mediaInfos[301] = &MediaInfo{
+		Type: MediaTypeTV, MediaSource: "themoviedb", MediaID: "3001",
+		TMDBID: 3001, Status: "Returning Series", TMDBFound: true,
+	}
+	mock.tmdbEpisodes["3001:1:"] = []TMDBEpisode{
+		{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-10"},
+		{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-24"},
+	}
+
+	summary, err := p.runMetaCheck(ctx)
+	if err != nil {
+		t.Fatalf("runMetaCheck failed: %v", err)
+	}
+	if !strings.Contains(summary, "元数据巡检") {
+		t.Fatalf("unexpected summary: %s", summary)
+	}
+
+	// Verify movies & full-BV never called TMDB
+	for _, skippedID := range []int64{101, 102, 103} {
+		if fetchedIDs[skippedID] != 0 {
+			t.Fatalf("sub %d should NOT call FetchMediaInfo when pause_enhanced_enabled=false, got %d calls", skippedID, fetchedIDs[skippedID])
+		}
+	}
+	// Verify paused movie was still adopted as external pause
+	if rec := p.getPauseRecord(ctx, 103); rec == nil || rec.Reason != PauseReasonExternal {
+		t.Fatalf("expected paused movie #103 to be adopted as external pause, got %+v", rec)
+	}
+	// Verify ONLY the brand-new untagged show (#301) sent a notification; the 6 legacy [待定] shows were silent
+	if len(mock.notifies) != 1 {
+		t.Fatalf("expected exactly 1 pending notify (for #301 only), got %d: %+v", len(mock.notifies), mock.notifies)
+	}
+	if !strings.Contains(mock.notifies[0].Title, "新开播热剧") {
+		t.Fatalf("expected notify title for 新开播热剧, got %q", mock.notifies[0].Title)
+	}
+	if !strings.Contains(mock.notifies[0].Text, "共 2 集") || strings.Contains(mock.notifies[0].Text, "共 99 集") {
+		t.Fatalf("expected pending notify to show real TMDB count (2) not lock (99), got %q", mock.notifies[0].Text)
+	}
+	// Verify all 6 legacy shows + 1 new show are tracked as pending
+	for _, id := range []int64{201, 202, 203, 204, 205, 206, 301} {
+		if !p.hasActivePendingSources(ctx, id) {
+			t.Fatalf("expected sub %d to have active pending source", id)
+		}
+	}
+
+	// Run common-check concurrently with empty NoDownloadActions -> must NOT call FetchMediaInfo for active movies #101/#102
+	commonMsg, err := p.runCommonCheck(ctx)
+	if err != nil || !strings.Contains(commonMsg, "通用巡检") {
+		t.Fatalf("runCommonCheck failed: err=%v msg=%q", err, commonMsg)
+	}
+	if fetchedIDs[101] != 0 || fetchedIDs[102] != 0 {
+		t.Fatalf("runCommonCheck must skip TMDB for movies when NoDownloadActions is empty, got 101=%d 102=%d", fetchedIDs[101], fetchedIDs[102])
+	}
+}
+
+type spyFetchHostAPI struct {
+	*mockHostAPI
+	onFetch func(id int64)
+}
+
+func (s *spyFetchHostAPI) FetchMediaInfo(ctx context.Context, sub *SubscribeRecord) (*MediaInfo, error) {
+	if sub != nil && s.onFetch != nil {
+		s.onFetch(sub.ID)
+	}
+	return s.mockHostAPI.FetchMediaInfo(ctx, sub)
+}

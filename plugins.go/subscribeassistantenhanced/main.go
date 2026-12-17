@@ -732,20 +732,55 @@ func (p *Plugin) runMetaCheck(ctx context.Context) (string, error) {
 		return changed
 	})
 
-	checked, changed := 0, 0
+	// Use bounded 6-worker concurrency so 160+ subscriptions finish well under MP-Go's 60s action timeout.
+	type checkItem struct {
+		sub *SubscribeRecord
+	}
+	workCh := make(chan checkItem, len(subs))
 	for _, s := range subs {
 		if resolveSubscribeMediaType(s) == MediaTypeUnknown {
 			continue
 		}
-		detail, derr := p.api.GetSubscribe(ctx, s.ID)
-		if derr != nil || detail == nil {
-			detail = s
+		if !cfg.PauseEnhancedEnabled && (!isTVSub(s) || isFullBestVersionSub(s)) && !strings.EqualFold(s.State, "S") && !strings.EqualFold(s.State, "P") {
+			continue
 		}
-		checked++
-		if res := p.handleMetaCheckSubscription(ctx, cfg, detail); res.Changed {
-			changed++
-		}
+		workCh <- checkItem{sub: s}
 	}
+	close(workCh)
+
+	var (
+		wg        sync.WaitGroup
+		countMu   sync.Mutex
+		checked   int
+		changed   int
+		workers   = 6
+	)
+	if len(subs) < workers {
+		workers = max(1, len(subs))
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				if ctx.Err() != nil {
+					return
+				}
+				detail, derr := p.api.GetSubscribe(ctx, item.sub.ID)
+				if derr != nil || detail == nil {
+					detail = item.sub
+				}
+				res := p.handleMetaCheckSubscription(ctx, cfg, detail)
+				countMu.Lock()
+				checked++
+				if res.Changed {
+					changed++
+				}
+				countMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 	msg := fmt.Sprintf("元数据巡检 %d 项（变更 %d）", checked, changed)
 	p.setLastRun(msg)
 	return msg, nil
@@ -803,8 +838,9 @@ func (p *Plugin) runCommonCheck(ctx context.Context) (string, error) {
 		subByID[s.ID] = s
 	}
 
-	// 1. 待定释放 (run_pending_release) + orphan blocks GC
+	// 1. 待定释放 (run_pending_release) + orphan blocks GC (bounded 6-worker concurrency)
 	released := 0
+	var relCandidates []*SubscribeRecord
 	for _, s := range subs {
 		if resolveSubscribeMediaType(s) == MediaTypeUnknown {
 			continue
@@ -812,16 +848,40 @@ func (p *Plugin) runCommonCheck(ctx context.Context) (string, error) {
 		if !p.hasActivePendingSources(ctx, s.ID) && !strings.EqualFold(s.State, "P") {
 			continue
 		}
-		_ = p.hasActiveDownloads(ctx, s.ID) // prunes expired hashless entries
-		mi, _ := p.api.FetchMediaInfo(ctx, s)
-		sources := p.activePendingSources(ctx, s.ID)
-		for _, src := range []string{PendingSourceJudge, PendingSourceGuard} {
-			if _, ok := sources[src]; ok {
-				if p.checkPendingExit(ctx, cfg, s, mi, nil, src) {
-					released++
-				}
-			}
+		relCandidates = append(relCandidates, s)
+	}
+	if len(relCandidates) > 0 {
+		relCh := make(chan *SubscribeRecord, len(relCandidates))
+		for _, s := range relCandidates {
+			relCh <- s
 		}
+		close(relCh)
+		var rwg sync.WaitGroup
+		var rmu sync.Mutex
+		for i := 0; i < min(6, len(relCandidates)); i++ {
+			rwg.Add(1)
+			go func() {
+				defer rwg.Done()
+				for s := range relCh {
+					if ctx.Err() != nil {
+						return
+					}
+					_ = p.hasActiveDownloads(ctx, s.ID)
+					mi, _ := p.api.FetchMediaInfo(ctx, s)
+					sources := p.activePendingSources(ctx, s.ID)
+					for _, src := range []string{PendingSourceJudge, PendingSourceGuard} {
+						if _, ok := sources[src]; ok {
+							if p.checkPendingExit(ctx, cfg, s, mi, nil, src) {
+								rmu.Lock()
+								released++
+								rmu.Unlock()
+							}
+						}
+					}
+				}
+			}()
+		}
+		rwg.Wait()
 	}
 	for sid := range p.store.ReadBlocks(ctx) {
 		id, _ := strconv.ParseInt(sid, 10, 64)
@@ -850,38 +910,40 @@ func (p *Plugin) runCommonCheck(ctx context.Context) (string, error) {
 		}
 	}
 
-	// 3. 无下载处理 (run_no_download_check)
+	// 3. 无下载处理 (run_no_download_check) — only query TMDB when actions are configured
 	noDLHandled := 0
-	for _, s := range subs {
-		st := strings.ToUpper(strings.TrimSpace(s.State))
-		if (st != "N" && st != "R" && st != "P") || resolveSubscribeMediaType(s) == MediaTypeUnknown {
-			continue
-		}
-		mi, _ := p.api.FetchMediaInfo(ctx, s)
-		lastDL := p.findLastDownloadDate(ctx, s)
-		dec := evaluateNoDownloadPolicy(s, mi, lastDL, cfg, todayDate(now))
-		if dec == nil {
-			continue
-		}
-		switch dec.Action {
-		case "pause":
-			changed, err := p.pauseSubscribe(ctx, cfg, s, mi, PauseRecord{Reason: PauseReasonNoDownload, Detail: dec.Reason}, false)
-			if err != nil || !changed {
+	if len(cfg.NoDownloadActions) > 0 && (cfg.MovieNoDownloadDays > 0 || cfg.TVNoDownloadDays > 0) {
+		for _, s := range subs {
+			st := strings.ToUpper(strings.TrimSpace(s.State))
+			if (st != "N" && st != "R" && st != "P") || resolveSubscribeMediaType(s) == MediaTypeUnknown {
 				continue
 			}
-			p.store.ClearTasksForPause(ctx, s.ID)
-		case "complete":
-			_ = p.api.ArchiveSubscribeHistory(ctx, s)
-			_ = p.api.DeleteSubscribe(ctx, s.ID)
-			p.store.ClearTasks(ctx, s.ID)
-		case "delete":
-			_ = p.api.DeleteSubscribe(ctx, s.ID)
-			p.store.ClearTasks(ctx, s.ID)
-		}
-		noDLHandled++
-		p.recordAudit(ctx, "无下载处理", formatSubscribe(s), "标记"+dec.Action, dec.Reason)
-		if cfg.Notify {
-			p.notifyNoDownload(ctx, s, mi, dec)
+			mi, _ := p.api.FetchMediaInfo(ctx, s)
+			lastDL := p.findLastDownloadDate(ctx, s)
+			dec := evaluateNoDownloadPolicy(s, mi, lastDL, cfg, todayDate(now))
+			if dec == nil {
+				continue
+			}
+			switch dec.Action {
+			case "pause":
+				changed, err := p.pauseSubscribe(ctx, cfg, s, mi, PauseRecord{Reason: PauseReasonNoDownload, Detail: dec.Reason}, false)
+				if err != nil || !changed {
+					continue
+				}
+				p.store.ClearTasksForPause(ctx, s.ID)
+			case "complete":
+				_ = p.api.ArchiveSubscribeHistory(ctx, s)
+				_ = p.api.DeleteSubscribe(ctx, s.ID)
+				p.store.ClearTasks(ctx, s.ID)
+			case "delete":
+				_ = p.api.DeleteSubscribe(ctx, s.ID)
+				p.store.ClearTasks(ctx, s.ID)
+			}
+			noDLHandled++
+			p.recordAudit(ctx, "无下载处理", formatSubscribe(s), "标记"+dec.Action, dec.Reason)
+			if cfg.Notify {
+				p.notifyNoDownload(ctx, s, mi, dec)
+			}
 		}
 	}
 

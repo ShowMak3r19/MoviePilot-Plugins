@@ -3,7 +3,7 @@ runtime: binary
 id: SubscribeAssistantEnhanced
 storage_namespace: SubscribeAssistantEnhanced
 name: 订阅助手（增强版）
-version: 0.8.0
+version: 0.8.1
 min_core_version: "1.0.0"
 description: 多场景管理订阅，实现订阅全生命周期管理：覆盖订阅待定、自动暂停、暂停低频补搜、无下载处理、下载超时/Tracker/手动删种与补搜、跳过近期删除、自动洗版与分集转全集、整理记录两阶段清理、完结守卫多信号引擎、站点集数探测、完成前观察、完成后增集自动纠错、识别增强及远程切换状态（完整 Go 移植自 InfinityPacer/MoviePilot-Plugins v0.8.0）。
 author: ShowMak3r19 (port of InfinityPacer)
