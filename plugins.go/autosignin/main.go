@@ -93,7 +93,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "AutoSignIn",
 		StorageNamespace: "AutoSignIn",
 		Name:             "站点自动签到",
-		Version:          "1.0.3",
+		Version:          "1.0.4",
 		Binary:           "autosignin",
 	}
 }
@@ -311,7 +311,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "AutoSignIn",
 		Title:    "站点自动签到",
 		Subtitle: "自动从本地 CookieCloud 拉取最新 Cookie 执行多站点签到与登录保活",
-		Version:  "1.0.3",
+		Version:  "1.0.4",
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -517,10 +517,48 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 }
 
 var (
-	reSignedOK = regexp.MustCompile(`(?i)(签到成功|已签到|已经签到|重复签到|连续签到|获得.*魔力|获得.*蝌蚪|获得.*猫粮|成功签到|attendance.*already|already.*check)`)
-	reNeedLog  = regexp.MustCompile(`(?i)(login\.php|name=["']username["']|需要登录|未登录|请先登录)`)
-	reHTMLTags = regexp.MustCompile(`<[^>]+>`)
+	reSignedOK    = regexp.MustCompile(`(?i)(签到成功|已签到|已经签到|重复签到|连续签到|获得.*魔力|获得.*蝌蚪|获得.*猫粮|成功签到|attendance.*already|already.*check)`)
+	reScriptBlock = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+	reStyleBlock  = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
+	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reLoginForm   = regexp.MustCompile(`(?i)(action=["'][^"']*(?:take)?login\.php|<input[^>]+type=["']password["']|<input[^>]+name=["']password["'])`)
+	reLoggedIn    = regexp.MustCompile(`(?i)(logout\.php|userdetails\.php\?id=|usercp\.php)`)
+	reNeedLogText = regexp.MustCompile(`(?i)(需要登录|未登录|请先登录|您尚未登录|not logged in|please log\s*in)`)
+	reHTMLTags    = regexp.MustCompile(`<[^>]+>`)
 )
+
+func isLoginURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	return path == "/login" || path == "/signin" ||
+		strings.HasSuffix(path, "/login.php") ||
+		strings.HasSuffix(path, "/takelogin.php")
+}
+
+func stripNonVisibleHTML(body string) string {
+	s := reScriptBlock.ReplaceAllString(body, " ")
+	s = reStyleBlock.ReplaceAllString(s, " ")
+	s = reHTMLComment.ReplaceAllString(s, " ")
+	return s
+}
+
+func isLoginRequired(finalURL, htmlBody string) bool {
+	if isLoginURL(finalURL) {
+		return true
+	}
+	cleaned := stripNonVisibleHTML(htmlBody)
+	if reLoginForm.MatchString(cleaned) {
+		return true
+	}
+	if reLoggedIn.MatchString(cleaned) {
+		return false
+	}
+	plain := strings.TrimSpace(reHTMLTags.ReplaceAllString(cleaned, " "))
+	return reNeedLogText.MatchString(plain)
+}
 
 func signMTeam(ctx context.Context, cli *http.Client, apiKey, ua string) (bool, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.m-team.cc/api/member/updateLastBrowse", nil)
@@ -544,9 +582,12 @@ func signMTeam(ctx context.Context, cli *http.Client, apiKey, ua string) (bool, 
 func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua string) (bool, string) {
 	// PterClub uses /attendance-ajax.php
 	if strings.Contains(domain, "pterclub") {
-		code, txt, err := httpGetText(ctx, cli, baseURL+"/attendance-ajax.php", ck, ua)
+		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance-ajax.php", ck, ua)
 		if err != nil {
 			return false, err.Error()
+		}
+		if isLoginRequired(finalURL, txt) {
+			return false, "Cookie 已失效，重定向至登录页"
 		}
 		var j map[string]any
 		if json.Unmarshal([]byte(txt), &j) == nil {
@@ -564,8 +605,8 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 
 	// CHDBits uses /bakatest.php or /attendance.php
 	if strings.Contains(domain, "chdbits") {
-		code, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
-		if err == nil && code == 200 && reSignedOK.MatchString(txt) {
+		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
+		if err == nil && code == 200 && !isLoginRequired(finalURL, txt) && reSignedOK.MatchString(txt) {
 			return true, "彩虹岛签到成功"
 		}
 		return visitSite(ctx, cli, baseURL+"/index.php", ck, ua)
@@ -573,11 +614,11 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 
 	// HDSky uses /showup.php (needs captcha if not already signed; verify index first)
 	if strings.Contains(domain, "hdsky") {
-		code, txt, err := httpGetText(ctx, cli, baseURL+"/index.php", ck, ua)
+		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/index.php", ck, ua)
 		if err != nil {
 			return false, err.Error()
 		}
-		if code == 200 && !reNeedLog.MatchString(txt) {
+		if code == 200 && !isLoginRequired(finalURL, txt) {
 			if strings.Contains(txt, "已签到") {
 				return true, "天空今日已签到"
 			}
@@ -600,15 +641,15 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 	}
 
 	// Generic NexusPHP (/attendance.php) — works for hhanclub, qingwapt, audiences, etc.
-	code, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
+	code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
 	if err != nil {
 		return false, err.Error()
 	}
-	if reNeedLog.MatchString(txt) {
+	if isLoginRequired(finalURL, txt) {
 		return false, "Cookie 已失效，重定向至登录页"
 	}
 	if code == 200 && reSignedOK.MatchString(txt) {
-		plain := strings.Join(strings.Fields(reHTMLTags.ReplaceAllString(txt, " ")), " ")
+		plain := strings.Join(strings.Fields(reHTMLTags.ReplaceAllString(stripNonVisibleHTML(txt), " ")), " ")
 		if m := reSignedOK.FindString(plain); m != "" {
 			return true, "签到成功：" + trimText(m, 80)
 		}
@@ -621,34 +662,38 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 }
 
 func visitSite(ctx context.Context, cli *http.Client, targetURL, ck, ua string) (bool, string) {
-	code, txt, err := httpGetText(ctx, cli, targetURL, ck, ua)
+	code, finalURL, txt, err := httpGetText(ctx, cli, targetURL, ck, ua)
 	if err != nil {
 		return false, err.Error()
 	}
-	if code == 200 && !reNeedLog.MatchString(txt) {
-		return true, "模拟登录访问成功（HTTP 200）"
-	}
-	if reNeedLog.MatchString(txt) {
+	if isLoginRequired(finalURL, txt) {
 		return false, "Cookie 已失效（页面要求登录）"
+	}
+	if code == 200 {
+		return true, "模拟登录访问成功（HTTP 200）"
 	}
 	return false, fmt.Sprintf("模拟登录返回 HTTP %d", code)
 }
 
-func httpGetText(ctx context.Context, cli *http.Client, target, ck, ua string) (int, string, error) {
+func httpGetText(ctx context.Context, cli *http.Client, target, ck, ua string) (int, string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	req.Header.Set("Cookie", ck)
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	resp, err := cli.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	defer resp.Body.Close()
+	finalURL := target
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	return resp.StatusCode, string(raw), err
+	return resp.StatusCode, finalURL, string(raw), err
 }
 
 func (p *Plugin) record(ctx context.Context, item HistoryItem) {

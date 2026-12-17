@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-16T17:21:00Z",
+  "updated_at": "2026-12-17T01:58:23Z",
   "plugins": [
     {
       "id": "AutoSignIn",
       "name": "站点自动签到",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "api_version": 1,
       "runtime": "binary",
       "description": "定时自动执行 PT 站点签到与模拟登录保活，支持直接从本地 CookieCloud 自动解密同步最新站点 Cookie，原生适配 NexusPHP、M-Team、猫站、彩虹岛、天空、观众、憨憨、青蛙等站点（移植自 thsrite/MoviePilot-Plugins）。",
@@ -25,14 +25,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/AutoSignIn-1.0.3-linux-amd64.tar.gz",
-          "sha256": "a6f608a833437edbb6e4af2c679f931a959483ec34d1380bc4a71f2bf0757557",
-          "size": 3470510
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.11/AutoSignIn-1.0.4-linux-amd64.tar.gz",
+          "sha256": "72adb99a2831570ad0d41e4d39d5721f562ed37dfa81e67afc4d2626063a2e55",
+          "size": 3474544
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/AutoSignIn-1.0.3-linux-arm64.tar.gz",
-          "sha256": "1c22864f09704a0eb591b7fb76ffac2651f17dff9989d8f870e4749640f44259",
-          "size": 3124659
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.11/AutoSignIn-1.0.4-linux-arm64.tar.gz",
+          "sha256": "63f9cb696a371b869768f0a8bcfba705ebb965821446756e65820bb994cc22a4",
+          "size": 3126100
         }
       }
     },
