@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +25,10 @@ import (
 )
 
 const (
-	kvHistoryKey = "history"
-	maxHistory   = 200
+	pluginVersion  = "1.0.5"
+	kvHistoryKey   = "history"
+	maxHistory     = 200
+	defaultOCRHost = "https://movie-pilot.org"
 )
 
 type Config struct {
@@ -36,6 +43,7 @@ type Config struct {
 	LoginDomains        string `json:"login_domains"`
 	CustomCookies       string `json:"custom_cookies"`
 	MTeamAPIKey         string `json:"mteam_api_key"`
+	OCRHost             string `json:"ocr_host"`
 	RetryKeyword        string `json:"retry_keyword"`
 }
 
@@ -59,7 +67,7 @@ type Plugin struct {
 
 var (
 	_ pluginsdk.Plugin              = (*Plugin)(nil)
-	_ pluginsdk.UISchemaPlugin = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin      = (*Plugin)(nil)
 	_ pluginsdk.HTTPProxyPlugin     = (*Plugin)(nil)
 	_ pluginsdk.CronPlugin          = (*Plugin)(nil)
 	_ pluginsdk.RuntimeStatusPlugin = (*Plugin)(nil)
@@ -73,6 +81,7 @@ func NewPlugin() *Plugin {
 			Cron:           "30 8 * * *",
 			CookieCloudURL: "http://127.0.0.1:13000/cookiecloud",
 			UserAgent:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+			OCRHost:        defaultOCRHost,
 			RetryKeyword:   "错误|失败",
 		},
 	}
@@ -93,7 +102,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		ID:               "AutoSignIn",
 		StorageNamespace: "AutoSignIn",
 		Name:             "站点自动签到",
-		Version:          "1.0.4",
+		Version:          pluginVersion,
 		Binary:           "autosignin",
 	}
 }
@@ -119,6 +128,9 @@ func (p *Plugin) applyConfigMap(m map[string]any) {
 	p.cfg.LoginDomains = strings.TrimSpace(webui.AsString(m, "login_domains", p.cfg.LoginDomains))
 	p.cfg.CustomCookies = strings.TrimSpace(webui.AsString(m, "custom_cookies", p.cfg.CustomCookies))
 	p.cfg.MTeamAPIKey = strings.TrimSpace(webui.AsString(m, "mteam_api_key", p.cfg.MTeamAPIKey))
+	if _, exists := m["ocr_host"]; exists {
+		p.cfg.OCRHost = strings.TrimSpace(webui.AsString(m, "ocr_host", ""))
+	}
 	if rk := strings.TrimSpace(webui.AsString(m, "retry_keyword", "")); rk != "" {
 		p.cfg.RetryKeyword = rk
 	}
@@ -137,6 +149,7 @@ func (p *Plugin) configMapLocked() map[string]any {
 		"login_domains":        p.cfg.LoginDomains,
 		"custom_cookies":       p.cfg.CustomCookies,
 		"mteam_api_key":        p.cfg.MTeamAPIKey,
+		"ocr_host":             p.cfg.OCRHost,
 		"retry_keyword":        p.cfg.RetryKeyword,
 	}
 }
@@ -272,13 +285,13 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) clearHistory(ctx context.Context) {
-		p.mu.Lock()
-		p.history = nil
-		host := p.host
-		p.mu.Unlock()
-		if host != nil {
-			_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
-		}
+	p.mu.Lock()
+	p.history = nil
+	host := p.host
+	p.mu.Unlock()
+	if host != nil {
+		_ = host.KVSet(ctx, kvHistoryKey, []HistoryItem{})
+	}
 }
 
 func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
@@ -311,7 +324,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		PluginID: "AutoSignIn",
 		Title:    "站点自动签到",
 		Subtitle: "自动从本地 CookieCloud 拉取最新 Cookie 执行多站点签到与登录保活",
-		Version:  "1.0.4",
+		Version:  pluginVersion,
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
 		KPIs: []webui.KPI{
@@ -328,6 +341,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 			{Key: "cookiecloud_password", Label: "CookieCloud 端对端密码", Type: "password"},
 			{Key: "sign_domains", Label: "签到站点域名（逗号分隔，留空自动对全部启用站点签到）", Type: "text", Full: true, Placeholder: "hhanclub.net,hdsky.me,ptchdbits.co,qingwapt.com,pterclub.net"},
 			{Key: "login_domains", Label: "模拟登录保活域名（逗号分隔）", Type: "text", Full: true, Placeholder: "hhanclub.net,audiences.me,hdsky.me,ptchdbits.co,qingwapt.com,pterclub.net"},
+			{Key: "ocr_host", Label: "验证码 OCR 服务地址（用于天空等带验证码站点，留空关闭）", Type: "text", Default: defaultOCRHost, Placeholder: defaultOCRHost},
 			{Key: "mteam_api_key", Label: "M-Team API Key（x-api-key，可选）", Type: "password"},
 			{Key: "custom_cookies", Label: "手工覆盖 Cookie（每行：域名|Cookie）", Type: "textarea", Full: true},
 			{Key: "retry_keyword", Label: "重试关键字正则", Type: "text", Default: "错误|失败"},
@@ -342,6 +356,15 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 		},
 		History: rows,
 	}
+}
+
+type targetSite struct {
+	Order  int
+	Name   string
+	Domain string
+	URL    string
+	DoSign bool
+	DoLog  bool
 }
 
 func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
@@ -371,17 +394,13 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 		}
 	}
 
-	// Build target site list from host sites + configured domains
-	type targetSite struct {
-		Name   string
-		Domain string
-		URL    string
-		DoSign bool
-		DoLog  bool
-	}
-	signSet := toLowerSet(webui.SplitCSV(cfg.SignDomains))
-	loginSet := toLowerSet(webui.SplitCSV(cfg.LoginDomains))
+	// Build target site list from host sites + configured domains in deterministic order
+	signList := webui.SplitCSV(cfg.SignDomains)
+	loginList := webui.SplitCSV(cfg.LoginDomains)
+	signSet := toLowerSet(signList)
+	loginSet := toLowerSet(loginList)
 	targets := map[string]*targetSite{}
+	nextOrder := 0
 
 	if host != nil {
 		if sites, err := host.ListSites(ctx); err == nil {
@@ -397,26 +416,56 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 				doL := loginSet[dom]
 				if doS || doL {
 					targets[dom] = &targetSite{
+						Order:  nextOrder,
 						Name:   nonEmptyOr(s.Name, dom),
 						Domain: dom,
 						URL:    "https://" + dom,
 						DoSign: doS,
 						DoLog:  doL,
 					}
+					nextOrder++
 				}
 			}
 		}
 	}
-	for dom := range signSet {
+	for _, rawDom := range signList {
+		dom := strings.ToLower(strings.TrimSpace(rawDom))
+		if dom == "" {
+			continue
+		}
 		if _, ok := targets[dom]; !ok {
-			targets[dom] = &targetSite{Name: dom, Domain: dom, URL: "https://" + dom, DoSign: true, DoLog: loginSet[dom]}
+			targets[dom] = &targetSite{Order: nextOrder, Name: dom, Domain: dom, URL: "https://" + dom, DoSign: true, DoLog: loginSet[dom]}
+			nextOrder++
 		}
 	}
-	for dom := range loginSet {
+	for _, rawDom := range loginList {
+		dom := strings.ToLower(strings.TrimSpace(rawDom))
+		if dom == "" {
+			continue
+		}
 		if t, ok := targets[dom]; ok {
 			t.DoLog = true
 		} else {
-			targets[dom] = &targetSite{Name: dom, Domain: dom, URL: "https://" + dom, DoLog: true}
+			targets[dom] = &targetSite{Order: nextOrder, Name: dom, Domain: dom, URL: "https://" + dom, DoLog: true}
+			nextOrder++
+		}
+	}
+
+	orderedTargets := make([]*targetSite, 0, len(targets))
+	for _, t := range targets {
+		orderedTargets = append(orderedTargets, t)
+	}
+	sort.Slice(orderedTargets, func(i, j int) bool {
+		if orderedTargets[i].Order != orderedTargets[j].Order {
+			return orderedTargets[i].Order < orderedTargets[j].Order
+		}
+		return orderedTargets[i].Domain < orderedTargets[j].Domain
+	})
+
+	var retryRe *regexp.Regexp
+	if rk := strings.TrimSpace(cfg.RetryKeyword); rk != "" {
+		if compiled, err := regexp.Compile("(?i)" + rk); err == nil {
+			retryRe = compiled
 		}
 	}
 
@@ -424,35 +473,12 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 	okCnt, failCnt := 0, 0
 	var detailRows [][]string
 
-	for _, t := range targets {
+	for _, t := range orderedTargets {
 		ck := customMap[t.Domain]
 		if ck == "" && ccPayload != nil {
 			ck = cookiecloud.ExtractDomainCookieString(ccPayload, t.Domain)
 		}
-		var ok bool
-		var detail string
-		mode := "签到"
-		if strings.Contains(t.Domain, "m-team") && cfg.MTeamAPIKey != "" {
-			mode = "M-Team保活"
-			ok, detail = signMTeam(ctx, cli, cfg.MTeamAPIKey, cfg.UserAgent)
-		} else if ck == "" {
-			ok = false
-			detail = "未找到该站点 Cookie（请检查 CookieCloud 同步或手工配置）"
-		} else if t.DoSign {
-			ok, detail = signSite(ctx, cli, t.Domain, t.URL, ck, cfg.UserAgent)
-			if !ok && t.DoLog {
-				// Fallback to simulated login visit
-				ok2, detail2 := visitSite(ctx, cli, t.URL, ck, cfg.UserAgent)
-				if ok2 {
-					ok = true
-					mode = "模拟登录"
-					detail = detail2 + "（签到回退）"
-				}
-			}
-		} else {
-			mode = "模拟登录"
-			ok, detail = visitSite(ctx, cli, t.URL, ck, cfg.UserAgent)
-		}
+		ok, mode, detail := executeTargetSite(ctx, cli, t, ck, cfg, retryRe)
 
 		statusStr := "成功"
 		if ok {
@@ -516,15 +542,80 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 	return msg, nil
 }
 
+// executeTargetSite runs sign-in or simulated login for one site with optional single retry.
+// A failed sign-in is NEVER masked as success by a simulated login fallback.
+func executeTargetSite(ctx context.Context, cli *http.Client, t *targetSite, ck string, cfg Config, retryRe *regexp.Regexp) (bool, string, string) {
+	runOnce := func() (bool, string, string) {
+		if strings.Contains(t.Domain, "m-team") && cfg.MTeamAPIKey != "" {
+			ok, detail := signMTeam(ctx, cli, cfg.MTeamAPIKey, cfg.UserAgent)
+			return ok, "M-Team保活", detail
+		}
+		if ck == "" {
+			return false, map[bool]string{true: "签到", false: "模拟登录"}[t.DoSign], "未找到该站点 Cookie（请检查 CookieCloud 同步或手工配置）"
+		}
+		if t.DoSign {
+			ok, detail := signSiteWithOptions(ctx, cli, t.Domain, t.URL, ck, cfg.UserAgent, cfg.OCRHost)
+			if !ok && t.DoLog && !strings.Contains(detail, "Cookie 已失效") {
+				// 仍执行模拟登录保活，但绝不把签到失败伪装成签到成功
+				if ok2, _ := visitSite(ctx, cli, t.URL, ck, cfg.UserAgent); ok2 {
+					detail += "（已保活，但签到未完成）"
+				}
+			}
+			return ok, "签到", detail
+		}
+		ok, detail := visitSite(ctx, cli, t.URL, ck, cfg.UserAgent)
+		return ok, "模拟登录", detail
+	}
+
+	ok, mode, detail := runOnce()
+	if !ok && shouldRetryFailure(detail, retryRe) {
+		select {
+		case <-ctx.Done():
+			return ok, mode, detail
+		case <-time.After(2 * time.Second):
+		}
+		ok, mode, detail = runOnce()
+	}
+	return ok, mode, detail
+}
+
+func shouldRetryFailure(detail string, retryRe *regexp.Regexp) bool {
+	if detail == "" || strings.Contains(detail, "Cookie 已失效") || strings.Contains(detail, "未找到该站点 Cookie") {
+		return false
+	}
+	if retryRe != nil && retryRe.MatchString(detail) {
+		return true
+	}
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "eof") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "http 5")
+}
+
 var (
-	reSignedOK    = regexp.MustCompile(`(?i)(签到成功|已签到|已经签到|重复签到|连续签到|获得.*魔力|获得.*蝌蚪|获得.*猫粮|成功签到|attendance.*already|already.*check)`)
-	reScriptBlock = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
-	reStyleBlock  = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
-	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reLoginForm   = regexp.MustCompile(`(?i)(action=["'][^"']*(?:take)?login\.php|<input[^>]+type=["']password["']|<input[^>]+name=["']password["'])`)
-	reLoggedIn    = regexp.MustCompile(`(?i)(logout\.php|userdetails\.php\?id=|usercp\.php)`)
-	reNeedLogText = regexp.MustCompile(`(?i)(需要登录|未登录|请先登录|您尚未登录|not logged in|please log\s*in)`)
-	reHTMLTags    = regexp.MustCompile(`<[^>]+>`)
+	reScriptBlock      = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+	reStyleBlock       = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style>`)
+	reTemplateBlock    = regexp.MustCompile(`(?is)<template\b[^>]*>.*?</template>`)
+	reNoScriptBlock    = regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript>`)
+	reHTMLComment      = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reLoginForm        = regexp.MustCompile(`(?i)(action=["'][^"']*(?:take)?login\.php|<input[^>]+type=["']password["']|<input[^>]+name=["']password["'])`)
+	reLoggedIn         = regexp.MustCompile(`(?i)(logout\.php|userdetails\.php\?id=|usercp\.php)`)
+	reNeedLogText      = regexp.MustCompile(`(?i)(需要登录|未登录|请先登录|您尚未登录|not logged in|please log\s*in)`)
+	reHTMLTags         = regexp.MustCompile(`<[^>]+>`)
+	reInputTag         = regexp.MustCompile(`(?is)<input\b[^>]*>`)
+	reButtonTag        = regexp.MustCompile(`(?is)<button\b[^>]*>(.*?)</button>`)
+	reAttrName         = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))`)
+	reAttrValue        = regexp.MustCompile(`(?i)\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))`)
+	reAttrType         = regexp.MustCompile(`(?i)\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))`)
+	reSignFailText     = regexp.MustCompile(`(?i)(?:签到|簽到)(?:失败|失敗|未成功)|(?:未|没有|沒有)(?:签到|簽到)成功|(?:您|你)(?:今天|今日)(?:尚未|还未|還未|未|没有|沒有)(?:完成)?(?:签到|簽到)`)
+	reAlreadySigned    = regexp.MustCompile(`(?i)(?:今天|今日)(?:已经|已)(?:签过到|签到|簽到)|(?:您|你)(?:今天|今日)(?:已经|已)(?:签过到|签到过|签到|簽到)|请勿重复(?:刷新|签到)|今日已签到|今天已经签过到了|you have already attend`)
+	reStrictSignOK     = regexp.MustCompile(`(?i)(签到成功|簽到成功|成功签到|签到已得\s*\d+|(?:本次|此次|今日|今天)(?:签到|簽到)(?:您|你)?(?:获得|獲得)(?:了)?\s*\d+|you have already attended\s+\d+\s+days)`)
+	reNexusSummary     = regexp.MustCompile(`这是您的第\s*(\d+)\s*次签到[，,、]?\s*已连续签到\s*(\d+)\s*天[，,。.\s]*(?:本次签到获得\s*(\d+(?:\.\d+)?)\s*(?:个|克|点|枚|颗)?([^\s，,。.!！<]+))?`)
+	reCHDBitsAlready   = regexp.MustCompile(`(?i)(?:今天|今日)(?:已经|已)(?:签过到|签到|簽到)`)
+	reCHDBitsReward    = regexp.MustCompile(`(?:获得了|获得|得到|奖励|发放)\s*(\d+(?:\.\d+)?)\s*(?:点|个)?魔力值?`)
+	reCHDBitsRuleNoise = regexp.MustCompile(`(?:不会用户[,，]?\s*获得|已退学用户签到[,，]?\s*获得|额外获得)\s*\d+(?:\.\d+)?\s*(?:点|个)?魔力值?`)
+	reHDSkySigned      = regexp.MustCompile(`(?i)(?:\[\s*已签到\s*\]|今日已签到|今天已签到|已签到)`)
 )
 
 func isLoginURL(rawURL string) bool {
@@ -541,8 +632,16 @@ func isLoginURL(rawURL string) bool {
 func stripNonVisibleHTML(body string) string {
 	s := reScriptBlock.ReplaceAllString(body, " ")
 	s = reStyleBlock.ReplaceAllString(s, " ")
+	s = reTemplateBlock.ReplaceAllString(s, " ")
+	s = reNoScriptBlock.ReplaceAllString(s, " ")
 	s = reHTMLComment.ReplaceAllString(s, " ")
 	return s
+}
+
+func visiblePlainText(body string) string {
+	cleaned := stripNonVisibleHTML(body)
+	plain := html.UnescapeString(reHTMLTags.ReplaceAllString(cleaned, " "))
+	return strings.Join(strings.Fields(plain), " ")
 }
 
 func isLoginRequired(finalURL, htmlBody string) bool {
@@ -558,6 +657,86 @@ func isLoginRequired(finalURL, htmlBody string) bool {
 	}
 	plain := strings.TrimSpace(reHTMLTags.ReplaceAllString(cleaned, " "))
 	return reNeedLogText.MatchString(plain)
+}
+
+func firstSubmatch(re *regexp.Regexp, s string) string {
+	m := re.FindStringSubmatch(s)
+	for i := 1; i < len(m); i++ {
+		if m[i] != "" {
+			return html.UnescapeString(strings.TrimSpace(m[i]))
+		}
+	}
+	return ""
+}
+
+func hasPendingSignInButton(cleanedHTML string) bool {
+	pendingLabels := map[string]bool{
+		"签到": true, "簽到": true, "立即签到": true, "立即簽到": true,
+		"每日签到": true, "打卡": true, "checkin": true, "checkinnow": true,
+	}
+	for _, tag := range reInputTag.FindAllString(cleanedHTML, -1) {
+		typ := strings.ToLower(firstSubmatch(reAttrType, tag))
+		if typ != "submit" {
+			continue
+		}
+		val := strings.ToLower(strings.Join(strings.Fields(firstSubmatch(reAttrValue, tag)), ""))
+		if pendingLabels[val] {
+			return true
+		}
+	}
+	for _, m := range reButtonTag.FindAllStringSubmatch(cleanedHTML, -1) {
+		label := strings.ToLower(strings.Join(strings.Fields(html.UnescapeString(reHTMLTags.ReplaceAllString(m[1], ""))), ""))
+		if pendingLabels[label] {
+			return true
+		}
+	}
+	return false
+}
+
+func extractNexusSignSummary(plain string) string {
+	m := reNexusSummary.FindStringSubmatch(plain)
+	if len(m) == 0 {
+		return ""
+	}
+	cnt, streak := m[1], m[2]
+	if len(m) >= 5 && m[3] != "" {
+		unit := strings.TrimRight(m[4], "。，,.!！")
+		return fmt.Sprintf("第%s次，连签%s天，+%s%s", cnt, streak, m[3], unit)
+	}
+	return fmt.Sprintf("第%s次签到，连签%s天", cnt, streak)
+}
+
+func parseCHDBitsForm(htmlBody string) (questionID string, choices []string, wantSkipVal string) {
+	wantSkipVal = "不会"
+	seen := map[string]bool{}
+	for _, tag := range reInputTag.FindAllString(htmlBody, -1) {
+		name := strings.ToLower(firstSubmatch(reAttrName, tag))
+		val := firstSubmatch(reAttrValue, tag)
+		switch name {
+		case "questionid":
+			if val != "" && questionID == "" {
+				questionID = val
+			}
+		case "choice[]":
+			if val != "" && !seen[val] {
+				seen[val] = true
+				choices = append(choices, val)
+			}
+		case "wantskip":
+			if val != "" {
+				wantSkipVal = val
+			}
+		}
+	}
+	return questionID, choices, wantSkipVal
+}
+
+func extractCHDBitsReward(plain string) string {
+	cleaned := reCHDBitsRuleNoise.ReplaceAllString(plain, " ")
+	if m := reCHDBitsReward.FindStringSubmatch(cleaned); len(m) >= 2 {
+		return fmt.Sprintf("获得%s魔力", m[1])
+	}
+	return ""
 }
 
 func signMTeam(ctx context.Context, cli *http.Client, apiKey, ua string) (bool, string) {
@@ -580,67 +759,266 @@ func signMTeam(ctx context.Context, cli *http.Client, apiKey, ua string) (bool, 
 }
 
 func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua string) (bool, string) {
-	// PterClub uses /attendance-ajax.php
+	return signSiteWithOptions(ctx, cli, domain, baseURL, ck, ua, defaultOCRHost)
+}
+
+func signSiteWithOptions(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua, ocrHost string) (bool, string) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+
 	if strings.Contains(domain, "pterclub") {
-		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance-ajax.php", ck, ua)
-		if err != nil {
-			return false, err.Error()
-		}
-		if isLoginRequired(finalURL, txt) {
-			return false, "Cookie 已失效，重定向至登录页"
-		}
-		var j map[string]any
-		if json.Unmarshal([]byte(txt), &j) == nil {
-			msg := strings.TrimSpace(fmt.Sprintf("%v %v", j["status"], j["message"]))
-			if fmt.Sprint(j["status"]) == "1" || strings.Contains(msg, "已") || strings.Contains(msg, "签到") {
-				return true, trimText(msg, 120)
-			}
-			return false, trimText(msg, 120)
-		}
-		if code == 200 && reSignedOK.MatchString(txt) {
-			return true, "猫站签到成功"
-		}
-		return false, fmt.Sprintf("HTTP %d", code)
+		return signPterClub(ctx, cli, baseURL, ck, ua)
 	}
-
-	// CHDBits uses /bakatest.php or /attendance.php
 	if strings.Contains(domain, "chdbits") {
-		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
-		if err == nil && code == 200 && !isLoginRequired(finalURL, txt) && reSignedOK.MatchString(txt) {
-			return true, "彩虹岛签到成功"
+		return signCHDBits(ctx, cli, baseURL, ck, ua)
+	}
+	if strings.Contains(domain, "hdsky") {
+		return signHDSky(ctx, cli, baseURL, ck, ua, ocrHost)
+	}
+	return signGenericNexusPHP(ctx, cli, baseURL, ck, ua)
+}
+
+func signPterClub(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
+	code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance-ajax.php", ck, ua)
+	if err != nil {
+		return false, err.Error()
+	}
+	if isLoginRequired(finalURL, txt) {
+		return false, "Cookie 已失效，重定向至登录页"
+	}
+	if code != 200 {
+		return false, fmt.Sprintf("猫站签到返回 HTTP %d", code)
+	}
+	var j map[string]any
+	if err := json.Unmarshal([]byte(txt), &j); err == nil {
+		status := strings.TrimSpace(fmt.Sprint(j["status"]))
+		rawMsg := ""
+		if v, ok := j["message"]; ok && v != nil {
+			rawMsg = fmt.Sprint(v)
 		}
-		return visitSite(ctx, cli, baseURL+"/index.php", ck, ua)
+		cleanMsg := visiblePlainText(rawMsg)
+		if status == "1" {
+			if summary := extractNexusSignSummary(cleanMsg); summary != "" {
+				return true, summary
+			}
+			return true, nonEmptyOr(trimText(cleanMsg, 80), "猫站签到成功")
+		}
+		if status == "0" && reAlreadySigned.MatchString(cleanMsg) {
+			return true, "今日已签到"
+		}
+		return false, nonEmptyOr(trimText(cleanMsg, 80), fmt.Sprintf("猫站签到失败（status=%s）", status))
+	}
+	plain := visiblePlainText(txt)
+	if reAlreadySigned.MatchString(plain) {
+		return true, "今日已签到"
+	}
+	if !reSignFailText.MatchString(plain) && reStrictSignOK.MatchString(plain) {
+		return true, "猫站签到成功"
+	}
+	return false, "猫站签到接口返回数据异常"
+}
+
+func signCHDBits(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
+	bakaURL := baseURL + "/bakatest.php"
+	code, finalURL, body, err := httpGetText(ctx, cli, bakaURL, ck, ua)
+	if err != nil {
+		return false, err.Error()
+	}
+	if isLoginRequired(finalURL, body) {
+		return false, "Cookie 已失效，重定向至登录页"
+	}
+	if code != 200 {
+		return false, fmt.Sprintf("彩虹岛签到页返回 HTTP %d", code)
 	}
 
-	// HDSky uses /showup.php (needs captcha if not already signed; verify index first)
-	if strings.Contains(domain, "hdsky") {
-		code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/index.php", ck, ua)
-		if err != nil {
-			return false, err.Error()
+	plain := visiblePlainText(body)
+	if reCHDBitsAlready.MatchString(plain) {
+		return true, "今日已签到"
+	}
+
+	questionID, choices, wantSkipVal := parseCHDBitsForm(body)
+	if questionID == "" || len(choices) == 0 {
+		return false, "彩虹岛签到失败：未解析到签到题目表单"
+	}
+
+	picked := choices[rand.Intn(len(choices))]
+	form := url.Values{}
+	form.Set("questionid", questionID)
+	form.Add("choice[]", picked)
+	form.Set("usercomment", "此刻心情:无")
+	form.Set("wantskip", wantSkipVal)
+
+	postCode, postFinalURL, postBody, err := httpPostFormText(ctx, cli, bakaURL, form, ck, ua, bakaURL)
+	if err != nil {
+		return false, "彩虹岛提交签到失败：" + err.Error()
+	}
+	if isLoginRequired(postFinalURL, postBody) {
+		return false, "Cookie 已失效，提交签到跳转登录页"
+	}
+	if postCode != 200 {
+		return false, fmt.Sprintf("彩虹岛提交签到返回 HTTP %d", postCode)
+	}
+
+	postPlain := visiblePlainText(postBody)
+	reward := extractCHDBitsReward(postPlain)
+	if reCHDBitsAlready.MatchString(postPlain) {
+		if reward != "" {
+			return true, "签到成功（" + reward + "）"
 		}
-		if code == 200 && !isLoginRequired(finalURL, txt) {
-			if strings.Contains(txt, "已签到") {
-				return true, "天空今日已签到"
+		return true, "今日已签到"
+	}
+
+	// 提交后回读 /bakatest.php 二次确认完成状态，避免说明文案里的魔力值数字造成假阳性
+	vCode, vFinalURL, vBody, vErr := httpGetText(ctx, cli, bakaURL, ck, ua)
+	if vErr != nil {
+		return false, "彩虹岛签到回读确认失败：" + vErr.Error()
+	}
+	if isLoginRequired(vFinalURL, vBody) {
+		return false, "Cookie 已失效，回读确认跳转登录页"
+	}
+	if vCode == 200 && reCHDBitsAlready.MatchString(visiblePlainText(vBody)) {
+		if reward != "" {
+			return true, "签到成功（" + reward + "）"
+		}
+		return true, "签到成功"
+	}
+	return false, "彩虹岛签到失败：提交后回读未确认已签到"
+}
+
+func signHDSky(ctx context.Context, cli *http.Client, baseURL, ck, ua, ocrHost string) (bool, string) {
+	indexURL := baseURL + "/index.php"
+	code, finalURL, txt, err := httpGetText(ctx, cli, indexURL, ck, ua)
+	if err != nil {
+		return false, err.Error()
+	}
+	if isLoginRequired(finalURL, txt) {
+		return false, "Cookie 已失效，重定向至登录页"
+	}
+	if code != 200 {
+		return false, fmt.Sprintf("天空首页返回 HTTP %d", code)
+	}
+
+	plain := visiblePlainText(txt)
+	if reHDSkySigned.MatchString(plain) {
+		return true, "今日已签到"
+	}
+
+	ocrHost = strings.TrimRight(strings.TrimSpace(ocrHost), "/")
+	if ocrHost == "" {
+		return false, "天空签到失败：未配置验证码 OCR 服务"
+	}
+
+	// 最多尝试 2 轮验证码获取与提交
+	for attempt := 0; attempt < 2; attempt++ {
+		imgHash, err := fetchHDSkyCaptchaHash(ctx, cli, baseURL, ck, ua)
+		if err != nil || imgHash == "" {
+			continue
+		}
+		captchaText, err := recognizeHDSkyCaptcha(ctx, cli, baseURL, imgHash, ck, ua, ocrHost)
+		if err != nil || len(captchaText) != 6 {
+			continue
+		}
+		form := url.Values{
+			"action":      {"showup"},
+			"imagehash":   {imgHash},
+			"imagestring": {captchaText},
+		}
+		pCode, _, pBody, err := httpPostFormText(ctx, cli, baseURL+"/showup.php", form, ck, ua, indexURL)
+		if err != nil || pCode != 200 {
+			continue
+		}
+		var res struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(pBody), &res) == nil {
+			if res.Success {
+				return true, "签到成功"
 			}
-			// Try posting showup action
-			form := url.Values{"action": {"showup"}}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/showup.php", strings.NewReader(form.Encode()))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Cookie", ck)
-			req.Header.Set("User-Agent", ua)
-			if resp, serr := cli.Do(req); serr == nil {
-				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-				resp.Body.Close()
-				if strings.Contains(string(raw), `"success":true`) || reSignedOK.MatchString(string(raw)) {
-					return true, "天空签到成功"
+			if res.Message == "date_unmatch" {
+				return true, "今日已签到"
+			}
+			if res.Message == "invalid_imagehash" {
+				continue
+			}
+			return false, "天空签到失败：" + trimText(res.Message, 80)
+		}
+	}
+	return false, "天空签到失败：验证码获取或 OCR 识别未通过"
+}
+
+func fetchHDSkyCaptchaHash(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (string, error) {
+	form := url.Values{"action": {"new"}}
+	for i := 0; i < 3; i++ {
+		code, _, body, err := httpPostFormText(ctx, cli, baseURL+"/image_code_ajax.php", form, ck, ua, baseURL+"/index.php")
+		if err == nil && code == 200 {
+			var res struct {
+				Success bool   `json:"success"`
+				Code    string `json:"code"`
+			}
+			if json.Unmarshal([]byte(body), &res) == nil && res.Success && strings.TrimSpace(res.Code) != "" {
+				return strings.TrimSpace(res.Code), nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return "", fmt.Errorf("获取验证码 hash 失败")
+}
+
+func recognizeHDSkyCaptcha(ctx context.Context, cli *http.Client, baseURL, imgHash, ck, ua, ocrHost string) (string, error) {
+	imgURL := fmt.Sprintf("%s/image.php?action=regimage&imagehash=%s", baseURL, url.QueryEscape(imgHash))
+	ocrURL := ocrHost + "/captcha/base64"
+	for i := 0; i < 3; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Cookie", ck)
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Referer", baseURL+"/index.php")
+		resp, err := cli.Do(req)
+		if err != nil {
+			continue
+		}
+		imgBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if rErr != nil || resp.StatusCode != 200 || len(imgBytes) == 0 {
+			continue
+		}
+
+		payload, _ := json.Marshal(map[string]string{
+			"base64_img": base64.StdEncoding.EncodeToString(imgBytes),
+		})
+		oReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ocrURL, bytes.NewReader(payload))
+		if err != nil {
+			return "", err
+		}
+		oReq.Header.Set("Content-Type", "application/json")
+		oResp, err := cli.Do(oReq)
+		if err != nil {
+			continue
+		}
+		oBody, _ := io.ReadAll(io.LimitReader(oResp.Body, 8192))
+		oResp.Body.Close()
+		if oResp.StatusCode == 200 {
+			var out struct {
+				Result string `json:"result"`
+			}
+			if json.Unmarshal(oBody, &out) == nil {
+				code := strings.TrimSpace(out.Result)
+				if len(code) == 6 {
+					return code, nil
 				}
 			}
-			return true, "天空模拟登录保活成功（若需验证码签到请手动或配 OCR）"
 		}
-		return false, "天空 Cookie 已失效或需登录"
 	}
+	return "", fmt.Errorf("OCR 识别未返回 6 位验证码")
+}
 
-	// Generic NexusPHP (/attendance.php) — works for hhanclub, qingwapt, audiences, etc.
+func signGenericNexusPHP(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
 	code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
 	if err != nil {
 		return false, err.Error()
@@ -648,17 +1026,26 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 	if isLoginRequired(finalURL, txt) {
 		return false, "Cookie 已失效，重定向至登录页"
 	}
-	if code == 200 && reSignedOK.MatchString(txt) {
-		plain := strings.Join(strings.Fields(reHTMLTags.ReplaceAllString(stripNonVisibleHTML(txt), " ")), " ")
-		if m := reSignedOK.FindString(plain); m != "" {
-			return true, "签到成功：" + trimText(m, 80)
-		}
-		return true, "签到成功"
+	if code != 200 {
+		return false, fmt.Sprintf("签到页返回 HTTP %d", code)
 	}
-	if code == 200 {
-		return true, "已访问签到页（HTTP 200）"
+
+	cleaned := stripNonVisibleHTML(txt)
+	plain := visiblePlainText(txt)
+
+	if reSignFailText.MatchString(plain) || hasPendingSignInButton(cleaned) {
+		return false, "签到失败：页面提示未完成签到"
 	}
-	return false, fmt.Sprintf("HTTP %d", code)
+	if summary := extractNexusSignSummary(plain); summary != "" {
+		return true, summary
+	}
+	if reAlreadySigned.MatchString(plain) {
+		return true, "今日已签到"
+	}
+	if m := reStrictSignOK.FindString(plain); m != "" {
+		return true, trimText(m, 60)
+	}
+	return false, "签到页未检测到成功凭据（HTTP 200）"
 }
 
 func visitSite(ctx context.Context, cli *http.Client, targetURL, ck, ua string) (bool, string) {
@@ -683,6 +1070,31 @@ func httpGetText(ctx context.Context, cli *http.Client, target, ck, ua string) (
 	req.Header.Set("Cookie", ck)
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer resp.Body.Close()
+	finalURL := target
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return resp.StatusCode, finalURL, string(raw), err
+}
+
+func httpPostFormText(ctx context.Context, cli *http.Client, target string, form url.Values, ck, ua, referer string) (int, string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, "", "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cookie", ck)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return 0, "", "", err

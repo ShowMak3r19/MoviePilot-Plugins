@@ -3,7 +3,7 @@ runtime: binary
 id: AutoSignIn
 storage_namespace: AutoSignIn
 name: 站点自动签到
-version: 1.0.4
+version: 1.0.5
 min_core_version: "1.0.0"
 description: 定时自动执行 PT 站点签到与模拟登录保活，支持直接从本地 CookieCloud 自动解密同步最新站点 Cookie，原生适配 NexusPHP、M-Team、猫站、彩虹岛、天空、观众、憨憨、青蛙等站点（移植自 thsrite/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of thsrite)

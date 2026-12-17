@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -100,7 +103,7 @@ func TestVisitSiteAndRedirectHandling(t *testing.T) {
 	})
 	mux.HandleFunc("/attendance.php", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><script>/* 未登录默认隐藏 */</script><p>签到成功，已连续签到 10 天</p></body></html>`))
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><script>/* 未登录默认隐藏 */</script><p>签到成功 这是您的第 350 次签到，已连续签到 69 天，本次签到获得 100 个蝌蚪。</p></body></html>`))
 	})
 
 	srv := httptest.NewServer(mux)
@@ -118,7 +121,235 @@ func TestVisitSiteAndRedirectHandling(t *testing.T) {
 	if ok, detail := visitSite(ctx, cli, srv.URL+"/cf403", "c_secure_uid=1", "UA"); ok || !strings.Contains(detail, "HTTP 403") {
 		t.Fatalf("expected /cf403 to report HTTP 403, got ok=%v detail=%q", ok, detail)
 	}
-	if ok, detail := signSite(ctx, cli, "example.pt", srv.URL, "c_secure_uid=1", "UA"); !ok || !strings.Contains(detail, "签到成功") {
-		t.Fatalf("expected signSite to succeed, got ok=%v detail=%q", ok, detail)
+	if ok, detail := signSite(ctx, cli, "qingwapt.com", srv.URL, "c_secure_uid=1", "UA"); !ok || detail != "第350次，连签69天，+100蝌蚪" {
+		t.Fatalf("expected structured nexus summary, got ok=%v detail=%q", ok, detail)
+	}
+}
+
+func TestSignCHDBits_BakaTestSuccessAndVerify(t *testing.T) {
+	var signed atomic.Bool
+	var gotQID, gotChoice, gotWantSkip string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/bakatest.php", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if signed.Load() {
+				_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><h1>每日签到</h1><p>今天已经签过到了，明天再来吧！</p></body></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a>
+				<h1>每日签到</h1>
+				<form action="/bakatest.php" method="post">
+					<input type="hidden" name="questionid" value="535" />
+					<input type='radio' name='choice[]' value='2' >柴达木盆地<br />
+					<input type='radio' name='choice[]' value='8' >吐鲁番盆地<br />
+					<input type="submit" name="submit" value="提交" />
+					<input type="submit" name="wantskip" value="不会" />
+					<p>1:不会用户,获得5魔力值<br />4:不会却回答正确额外获得5魔力值</p>
+				</form></body></html>`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			gotQID = r.FormValue("questionid")
+			gotChoice = r.FormValue("choice[]")
+			gotWantSkip = r.FormValue("wantskip")
+			signed.Store(true)
+			_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><p>签到完成，您获得了 5 点魔力值！</p></body></html>`))
+			return
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ok, detail := signSite(context.Background(), srv.Client(), "ptchdbits.co", srv.URL, "c_secure_uid=1", "UA")
+	if !ok {
+		t.Fatalf("expected CHDBits sign-in to succeed, got ok=%v detail=%q", ok, detail)
+	}
+	if gotQID != "535" || (gotChoice != "2" && gotChoice != "8") || gotWantSkip != "不会" {
+		t.Fatalf("unexpected POST payload: qid=%q choice=%q wantskip=%q", gotQID, gotChoice, gotWantSkip)
+	}
+	if !strings.Contains(detail, "获得5魔力") {
+		t.Fatalf("expected reward in detail, got %q", detail)
+	}
+
+	// Second call should see already-signed without POSTing again
+	ok2, detail2 := signSite(context.Background(), srv.Client(), "ptchdbits.co", srv.URL, "c_secure_uid=1", "UA")
+	if !ok2 || detail2 != "今日已签到" {
+		t.Fatalf("expected second CHDBits call to report 今日已签到, got ok=%v detail=%q", ok2, detail2)
+	}
+}
+
+func TestSignCHDBits_UnconfirmedMustFailNotFakeSuccess(t *testing.T) {
+	mux := http.NewServeMux()
+	// Even if homepage returns 200, bakatest failure must NOT be masked as success
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a></body></html>`))
+	})
+	mux.HandleFunc("/bakatest.php", func(w http.ResponseWriter, r *http.Request) {
+		// Always returns the unanswered question form (including rules with "5魔力值")
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a>
+			<form action="/bakatest.php" method="post">
+				<input type="hidden" name="questionid" value="999" />
+				<input type="radio" name="choice[]" value="1" />A
+				<input type="submit" name="wantskip" value="不会" />
+				<p>1:不会用户,获得5魔力值<br />2:已退学用户签到,获得10魔力值<br />4:不会却回答正确额外获得5魔力值</p>
+			</form></body></html>`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ok, detail := signSite(context.Background(), srv.Client(), "ptchdbits.co", srv.URL, "c_secure_uid=1", "UA")
+	if ok {
+		t.Fatalf("expected unconfirmed CHDBits sign-in to fail, got ok=true detail=%q", detail)
+	}
+	if !strings.Contains(detail, "未确认已签到") {
+		t.Fatalf("unexpected detail: %q", detail)
+	}
+
+	// Verify executeTargetSite also keeps ok=false even when DoLog=true
+	target := &targetSite{Name: "彩虹岛", Domain: "ptchdbits.co", URL: srv.URL, DoSign: true, DoLog: true}
+	okExec, mode, detailExec := executeTargetSite(context.Background(), srv.Client(), target, "c_secure_uid=1", Config{UserAgent: "UA"}, nil)
+	if okExec || mode != "签到" || !strings.Contains(detailExec, "已保活，但签到未完成") {
+		t.Fatalf("expected executeTargetSite to keep failure and annotate keep-alive, got ok=%v mode=%q detail=%q", okExec, mode, detailExec)
+	}
+}
+
+func TestSignPterClub_StrictAndClean(t *testing.T) {
+	var mode atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/attendance-ajax.php", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			_, _ = w.Write([]byte(`{"status":"1","data":" (签到已成功130)","message":"<p>这是您的第 <b>328</b> 次签到，已连续签到 <b>69</b> 天。</p><p>本次签到获得 <b>130</b> 克猫粮。</p>"}`))
+		case 1:
+			_, _ = w.Write([]byte(`{"status":"0","data":"抱歉","message":"您今天已经签到过了，请勿重复刷新。"}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"status":"0","data":"错误","message":"签到失败，请稍后重试"}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ok, detail := signSite(context.Background(), srv.Client(), "pterclub.net", srv.URL, "c=1", "UA")
+	if !ok || detail != "第328次，连签69天，+130猫粮" {
+		t.Fatalf("case 0 failed: ok=%v detail=%q", ok, detail)
+	}
+
+	mode.Store(1)
+	ok, detail = signSite(context.Background(), srv.Client(), "pterclub.net", srv.URL, "c=1", "UA")
+	if !ok || detail != "今日已签到" {
+		t.Fatalf("case 1 failed: ok=%v detail=%q", ok, detail)
+	}
+
+	mode.Store(2)
+	ok, detail = signSite(context.Background(), srv.Client(), "pterclub.net", srv.URL, "c=1", "UA")
+	if ok || !strings.Contains(detail, "签到失败") {
+		t.Fatalf("case 2 should fail on status=0 error message: ok=%v detail=%q", ok, detail)
+	}
+}
+
+func TestSignGenericNexusPHP_NoFalsePositiveFromRules(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rules-only/attendance.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a>
+			<p>首次签到获得10个憨豆。每次连续签到可额外获得5个憨豆。</p>
+			<form method="post"><input type="submit" value="立即签到" /></form>
+		</body></html>`))
+	})
+	mux.HandleFunc("/hhan-ok/attendance.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a>
+			<p>首次签到获得10个憨豆。每次连续签到可额外获得5个憨豆，若某天未签到则会断签。</p>
+			<p>这是您的第470次签到，已连续签到69天，本次签到获得350个憨豆。你目前拥有补签卡26张。</p>
+		</body></html>`))
+	})
+	mux.HandleFunc("/empty-200/attendance.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><p>系统维护中</p></body></html>`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	if ok, detail := signGenericNexusPHP(context.Background(), srv.Client(), srv.URL+"/rules-only", "c=1", "UA"); ok {
+		t.Fatalf("expected rules-only page with pending button to fail, got ok=true detail=%q", detail)
+	}
+	if ok, detail := signGenericNexusPHP(context.Background(), srv.Client(), srv.URL+"/hhan-ok", "c=1", "UA"); !ok || detail != "第470次，连签69天，+350憨豆" {
+		t.Fatalf("expected hhan summary, got ok=%v detail=%q", ok, detail)
+	}
+	if ok, detail := signGenericNexusPHP(context.Background(), srv.Client(), srv.URL+"/empty-200", "c=1", "UA"); ok {
+		t.Fatalf("expected empty 200 without evidence to fail, got ok=true detail=%q", detail)
+	}
+}
+
+func TestSignHDSky_OCRCaptchaFlowAndFailure(t *testing.T) {
+	var ocrOK atomic.Bool
+	ocrOK.Store(true)
+
+	ocrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/captcha/base64" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["base64_img"] == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if ocrOK.Load() {
+			_, _ = w.Write([]byte(`{"result":"AB12CD"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"result":""}`))
+		}
+	}))
+	defer ocrSrv.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/index.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><a id="showup">签到</a></body></html>`))
+	})
+	mux.HandleFunc("/image_code_ajax.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"code":"hash123456"}`))
+	})
+	mux.HandleFunc("/image.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fake-png-bytes"))
+	})
+	mux.HandleFunc("/showup.php", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.FormValue("imagehash") == "hash123456" && r.FormValue("imagestring") == "AB12CD" {
+			_, _ = w.Write([]byte(`{"success":true,"message":"50"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":false,"message":"invalid_imagehash"}`))
+	})
+
+	siteSrv := httptest.NewServer(mux)
+	defer siteSrv.Close()
+
+	ok, detail := signSiteWithOptions(context.Background(), siteSrv.Client(), "hdsky.me", siteSrv.URL, "c=1", "UA", ocrSrv.URL)
+	if !ok || detail != "签到成功" {
+		t.Fatalf("expected HDSky OCR sign-in to succeed, got ok=%v detail=%q", ok, detail)
+	}
+
+	ocrOK.Store(false)
+	ok, detail = signSiteWithOptions(context.Background(), siteSrv.Client(), "hdsky.me", siteSrv.URL, "c=1", "UA", ocrSrv.URL)
+	if ok {
+		t.Fatalf("expected HDSky OCR failure to return ok=false, got ok=true detail=%q", detail)
+	}
+}
+
+func TestShouldRetryFailure(t *testing.T) {
+	re := regexp.MustCompile("(?i)错误|失败")
+	if shouldRetryFailure("Cookie 已失效（页面要求登录）", re) {
+		t.Fatal("must not retry expired cookie")
+	}
+	if !shouldRetryFailure("彩虹岛签到失败：提交后回读未确认已签到", re) {
+		t.Fatal("should retry failure matching retry_keyword")
+	}
+	if !shouldRetryFailure("context deadline exceeded (Client.Timeout)", nil) {
+		t.Fatal("should retry timeout")
 	}
 }
