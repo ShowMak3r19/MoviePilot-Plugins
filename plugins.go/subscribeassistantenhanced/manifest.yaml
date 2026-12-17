@@ -1,0 +1,75 @@
+api_version: 1
+runtime: binary
+id: SubscribeAssistantEnhanced
+storage_namespace: SubscribeAssistantEnhanced
+name: 订阅助手（增强版）
+version: 0.8.0
+min_core_version: "1.0.0"
+description: 多场景管理订阅，实现订阅全生命周期管理：覆盖订阅待定、自动暂停、暂停低频补搜、无下载处理、下载超时/Tracker/手动删种与补搜、跳过近期删除、自动洗版与分集转全集、整理记录两阶段清理、完结守卫多信号引擎、站点集数探测、完成前观察、完成后增集自动纠错、识别增强及远程切换状态（完整 Go 移植自 InfinityPacer/MoviePilot-Plugins v0.8.0）。
+author: ShowMak3r19 (port of InfinityPacer)
+author_url: https://github.com/InfinityPacer/MoviePilot-Plugins
+label: 订阅,自动化,待定,洗版,守卫
+order: 5
+auth_level: 1
+binary: subscribeassistantenhanced
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - metadata:read
+  - downloader:read
+  - downloader:write
+  - mediaserver:read
+  - transfer:read
+  - subscribe:read
+  - subscribe:write
+  - media:recognize
+  - site:read
+  - notify:send
+events:
+  - subscribe.matched
+  - download.added
+  - transfer.complete
+  - message.action
+resources:
+  max_memory_mb: 384
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 8
+cron_jobs:
+  - id: SubscribeAssistantEnhanced_meta_check
+    name: 元数据检查
+    expr: "0 */3 * * *"
+    action: /meta-check
+    description: 定时复核订阅元数据、待定与暂停生命周期状态
+  - id: SubscribeAssistantEnhanced_download
+    name: 下载任务检查
+    expr: "*/10 * * * *"
+    action: /download-check
+    description: 定时读取下载器状态，处理进度感知超时、Tracker 关键词、手动删种与下载待定释放
+  - id: SubscribeAssistantEnhanced_common_check
+    name: 通用巡检
+    expr: "*/30 * * * *"
+    action: /common-check
+    description: 待定释放、一致性检查、无下载处理、暂停订阅补搜、站点证据采样与过期记录清理
+  - id: SubscribeAssistantEnhanced_best_version
+    name: 洗版订阅检查
+    expr: "0 15 * * *"
+    action: /best-version-check
+    description: 定时推进洗版订阅时限检查与分集转全集
+  - id: SubscribeAssistantEnhanced_verify
+    name: 自动纠错
+    expr: "0 */12 * * *"
+    action: /verify-check
+    description: 定时复核完成快照，发现 TMDB 新增集数自动重建订阅
+sidebar_nav:
+  - nav_key: main
+    title: 订阅助手（增强版）
+    icon: sliders
+    section: automation
+    permission: manage
+    order: 5
+ui:
+  mode: json_schema

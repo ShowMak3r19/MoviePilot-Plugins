@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-17T01:58:23Z",
+  "updated_at": "2026-12-17T12:30:08Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -175,38 +175,6 @@
       }
     },
     {
-      "id": "IYUUAutoSeed",
-      "name": "IYUU自动辅种",
-      "version": "1.0.3",
-      "api_version": 1,
-      "runtime": "binary",
-      "description": "对接新版 IYUU 官方 API (2025.iyuu.cn)，扫描下载器做种 info_hash 批量查询可辅站点并自动下载辅种（支持跳过校验、复用路径、标签及自动全量回退，移植自 jxxghp/MoviePilot-Plugins）。",
-      "author": "ShowMak3r19 (port of jxxghp, CKun)",
-      "author_url": "https://github.com/jxxghp/MoviePilot-Plugins",
-      "label": "辅种,IYUU,PT,下载器",
-      "min_core_version": "1.0.0",
-      "permissions": [
-        "kv:read",
-        "kv:write",
-        "config:read",
-        "config:write",
-        "notify:send"
-      ],
-      "requires": {},
-      "artifacts": {
-        "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-amd64.tar.gz",
-          "sha256": "62dbe0f289e7eaf60d9f86884f91c5e2cd0f484d01c1d71838e70ffbc77c3d28",
-          "size": 3505413
-        },
-        "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-arm64.tar.gz",
-          "sha256": "68a455a4dfc25f736abddaed6cb4b615fc5d741c5ab1ffa088cf8d85815318d3",
-          "size": 3160466
-        }
-      }
-    },
-    {
       "id": "ImdbSource",
       "name": "IMDb源与探索",
       "version": "1.0.2",
@@ -239,6 +207,38 @@
           "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.6/ImdbSource-1.0.2-linux-arm64.tar.gz",
           "sha256": "9134338a9a816792cd72df0f2b960195c9c1ef2fa838903ae085cbecc9be24f2",
           "size": 3104986
+        }
+      }
+    },
+    {
+      "id": "IYUUAutoSeed",
+      "name": "IYUU自动辅种",
+      "version": "1.0.3",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "对接新版 IYUU 官方 API (2025.iyuu.cn)，扫描下载器做种 info_hash 批量查询可辅站点并自动下载辅种（支持跳过校验、复用路径、标签及自动全量回退，移植自 jxxghp/MoviePilot-Plugins）。",
+      "author": "ShowMak3r19 (port of jxxghp, CKun)",
+      "author_url": "https://github.com/jxxghp/MoviePilot-Plugins",
+      "label": "辅种,IYUU,PT,下载器",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "kv:read",
+        "kv:write",
+        "config:read",
+        "config:write",
+        "notify:send"
+      ],
+      "requires": {},
+      "artifacts": {
+        "linux/amd64": {
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-amd64.tar.gz",
+          "sha256": "62dbe0f289e7eaf60d9f86884f91c5e2cd0f484d01c1d71838e70ffbc77c3d28",
+          "size": 3505413
+        },
+        "linux/arm64": {
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.7/IYUUAutoSeed-1.0.3-linux-arm64.tar.gz",
+          "sha256": "68a455a4dfc25f736abddaed6cb4b615fc5d741c5ab1ffa088cf8d85815318d3",
+          "size": 3160466
         }
       }
     },
@@ -352,7 +352,7 @@
       "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
-      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie \u0026 UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
+      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie & UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
       "author": "ShowMak3r19 (port of thsrite)",
       "author_url": "https://github.com/thsrite/MoviePilot-Plugins",
       "label": "站点,Cookie,保活,FlareSolverr",
@@ -379,15 +379,15 @@
       }
     },
     {
-      "id": "SubscribeAssistantMod",
-      "name": "订阅助手魔改版",
-      "version": "1.1.3",
+      "id": "SubscribeAssistantEnhanced",
+      "name": "订阅助手（增强版）",
+      "version": "0.8.0",
       "api_version": 1,
       "runtime": "binary",
-      "description": "订阅待定与全生命周期保护：内置 10 秒超轻量新订阅极速监听，新剧刚添加即抢在首次搜索前判定并锁高总集数（含 TMDB 暂未收录低集数兜底保护），保持运行态正常追更，完结后自动恢复真实集数（适配 MoviePilot-Neo-Go，移植自 InfinityPacer \u0026 Seed680）。",
-      "author": "ShowMak3r19 (port of InfinityPacer, Seed680)",
+      "description": "多场景管理订阅，实现订阅全生命周期管理：覆盖订阅待定、自动暂停、暂停低频补搜、无下载处理、下载超时/Tracker/手动删种与补搜、跳过近期删除、自动洗版与分集转全集、整理记录两阶段清理、完结守卫多信号引擎、站点集数探测、完成前观察、完成后增集自动纠错、识别增强及远程切换状态（完整 Go 移植自 InfinityPacer/MoviePilot-Plugins v0.8.0）。",
+      "author": "ShowMak3r19 (port of InfinityPacer)",
       "author_url": "https://github.com/InfinityPacer/MoviePilot-Plugins",
-      "label": "订阅,自动化,待定,防完结",
+      "label": "订阅,自动化,待定,洗版,守卫",
       "min_core_version": "1.0.0",
       "permissions": [
         "kv:read",
@@ -396,24 +396,29 @@
         "config:write",
         "metadata:read",
         "downloader:read",
+        "downloader:write",
         "mediaserver:read",
+        "transfer:read",
         "subscribe:read",
         "subscribe:write",
+        "media:recognize",
+        "site:read",
         "notify:send"
       ],
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.10/SubscribeAssistantMod-1.1.3-linux-amd64.tar.gz",
-          "sha256": "c30ea9313cd473b7a68e05eedbe583c2b36cda6105424d2faaa308eea83b6f1d",
-          "size": 3380168
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.12/SubscribeAssistantEnhanced-0.8.0-linux-amd64.tar.gz",
+          "sha256": "c41819dc4a488351f57376867051dccb1d43bb7a7148903c3ba61f858d4e6905",
+          "size": 3783976
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.10/SubscribeAssistantMod-1.1.3-linux-arm64.tar.gz",
-          "sha256": "8c25184597b0a2fcb476a19cc8037c9789aad389b81a89d117c2e8174aec62ef",
-          "size": 3033018
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.12/SubscribeAssistantEnhanced-0.8.0-linux-arm64.tar.gz",
+          "sha256": "a92bbeb29c6d6526d0c0c15d5719e4d7eb96f806e7c5d7580f2af1bfe7d19ded",
+          "size": 3419318
         }
-      }
+      },
+      "icon": "https://raw.githubusercontent.com/ShowMak3r19/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     },
     {
       "id": "TorrentTransfer",
