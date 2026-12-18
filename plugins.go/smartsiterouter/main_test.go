@@ -574,3 +574,56 @@ func TestUISchemaAndActions(t *testing.T) {
 		t.Fatalf("unexpected UISchema: err=%v schema=%+v", err, schema)
 	}
 }
+
+func TestLongRunningDonghuaIgnoresOldPacksAndWideRanges(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 22, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	completed := make([]int, 250)
+	for i := range completed {
+		completed[i] = i + 1
+	}
+	mock.subs[701] = &SubscribeRecord{
+		ID:                701,
+		Name:              "完美世界",
+		Type:              "电视剧",
+		Season:            intPtr(1),
+		TotalEpisode:      99,
+		LackEpisode:       99,
+		State:             "R",
+		MediaCategory:     "国漫",
+		Sites:             []int64{9},
+		CompletedEpisodes: completed,
+	}
+	mock.metas[701] = &MediaMeta{
+		Type:          "电视剧",
+		Title:         "完美世界",
+		OriginalTitle: "Perfect World",
+		Status:        "Returning Series",
+	}
+	// 1. E01-E250 已全部入库 + 2023 老合集包（超过 14 天）都不应触发倒计时
+	mock.feeds[2] = []TorrentResource{
+		{SiteID: 2, Title: "Perfect World S01E01-E250 2021 2160p WEB-DL 中字", Seeders: 30, PubDate: t0.Format("2006-01-02 15:04:05")},
+		{SiteID: 2, Title: "Perfect World S01 Complete 2021 2160p WEB-DL 中字", Seeders: 10, PubDate: t0.Add(-60 * 24 * time.Hour).Format("2006-01-02 15:04:05")},
+	}
+
+	p := newTestPlugin(mock, t0, false)
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	rec, _ := p.store.GetRoute(context.Background(), 701)
+	if len(rec.Watches) != 0 {
+		t.Fatalf("completed E01-E250 & old pack must not trigger watch, got %+v", rec.Watches)
+	}
+
+	// 2. 新发的第 251 集（今天发布）则必须精准命中 E251 并启动倒计时
+	mock.feeds[2] = []TorrentResource{
+		{SiteID: 2, Title: "Perfect World S01E251 2021 2160p WEB-DL 中字", Seeders: 15, PubDate: t0.Format("2006-01-02 15:04:05")},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	rec, _ = p.store.GetRoute(context.Background(), 701)
+	if _, ok := rec.Watches["E251"]; !ok {
+		t.Fatalf("expected E251 watch to be recorded, got %+v", rec.Watches)
+	}
+}

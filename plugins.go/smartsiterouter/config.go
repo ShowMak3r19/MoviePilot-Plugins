@@ -18,11 +18,12 @@ type Config struct {
 	Tier1Sites string `json:"tier1_sites"`
 	Tier2Sites string `json:"tier2_sites"`
 
-	Tier1WaitHours       float64 `json:"tier1_wait_hours"`
-	Tier2WaitHours       float64 `json:"tier2_wait_hours"`
-	StrictTwoStage       bool    `json:"strict_two_stage"`
-	UseTorrentPubDate    bool    `json:"use_torrent_pubdate"`
-	MinTier1GraceMinutes int     `json:"min_tier1_grace_minutes"`
+	Tier1WaitHours         float64 `json:"tier1_wait_hours"`
+	Tier2WaitHours         float64 `json:"tier2_wait_hours"`
+	StrictTwoStage         bool    `json:"strict_two_stage"`
+	UseTorrentPubDate      bool    `json:"use_torrent_pubdate"`
+	MinTier1GraceMinutes   int     `json:"min_tier1_grace_minutes"`
+	MaxChasingTorrentDays  int     `json:"max_chasing_torrent_days"`
 
 	OldTVDays              int    `json:"old_tv_days"`
 	OldMovieDays           int    `json:"old_movie_days"`
@@ -59,6 +60,7 @@ func DefaultConfig() Config {
 		StrictTwoStage:         true,
 		UseTorrentPubDate:      true,
 		MinTier1GraceMinutes:   defaultGraceMins,
+		MaxChasingTorrentDays:  14,
 		OldTVDays:              90,
 		OldMovieDays:           180,
 		ManageBestVersion:      false,
@@ -66,7 +68,7 @@ func DefaultConfig() Config {
 		OldEmptyRoundsFallback: 2,
 		ScanIntervalMinutes:    20,
 		NewSubWatchInterval:    10,
-		ColdProbeMaxPerRun:     5,
+		ColdProbeMaxPerRun:     3,
 		ColdProbeCooldownHours: 3,
 		TriggerSearchOnUpgrade: true,
 		MPAPIURL:               defaultMPAPIURL,
@@ -118,6 +120,12 @@ func ParseConfig(base Config, raw map[string]any) Config {
 		v := webui.AsInt(raw, "min_tier1_grace_minutes", cfg.MinTier1GraceMinutes)
 		if v >= 0 && v <= 180 {
 			cfg.MinTier1GraceMinutes = v
+		}
+	}
+	if _, ok := raw["max_chasing_torrent_days"]; ok {
+		v := webui.AsInt(raw, "max_chasing_torrent_days", cfg.MaxChasingTorrentDays)
+		if v >= 0 && v <= 365 {
+			cfg.MaxChasingTorrentDays = v
 		}
 	}
 	if _, ok := raw["old_tv_days"]; ok {
@@ -213,6 +221,7 @@ func (c Config) ToMap() map[string]any {
 		"strict_two_stage":          c.StrictTwoStage,
 		"use_torrent_pubdate":       c.UseTorrentPubDate,
 		"min_tier1_grace_minutes":   c.MinTier1GraceMinutes,
+		"max_chasing_torrent_days":  c.MaxChasingTorrentDays,
 		"old_tv_days":               c.OldTVDays,
 		"old_movie_days":            c.OldMovieDays,
 		"manage_best_version":       c.ManageBestVersion,

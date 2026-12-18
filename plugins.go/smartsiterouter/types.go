@@ -3,7 +3,7 @@ package main
 const (
 	pluginID      = "SmartSiteRouter"
 	pluginName    = "智能梯队选站"
-	pluginVersion = "1.0.0"
+	pluginVersion = "1.0.1"
 
 	defaultMPAPIURL  = "http://127.0.0.1:13000"
 	defaultTMDBBase  = "https://api.themoviedb.org/3"

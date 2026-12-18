@@ -343,7 +343,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		}
 	}
 
-	// 4. 扫描非 Tier 1 站点首页最新流（一轮仅 O(6) 请求）
+	// 4. 并发扫描非 Tier 1 站点首页最新流（一轮仅 O(6) 请求，3 并发约 2 秒完成）
 	type taggedTorrent struct {
 		Tier TierLevel
 		Site SiteInfo
@@ -352,30 +352,47 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 	var feedPool []taggedTorrent
 	if scanFeeds && len(chasingSubs) > 0 {
 		nonT1 := append(append([]int64(nil), tiers.Tier2IDs...), tiers.Tier3IDs...)
+		var feedMu sync.Mutex
+		sem := make(chan struct{}, 3)
+		var wg sync.WaitGroup
 		for _, sid := range nonT1 {
-			if ctx.Err() != nil {
-				break
-			}
-			tLevel := tiers.TierOfSite(sid)
-			sInfo := tiers.ByID[sid]
-			items, ferr := p.api.FetchSiteResources(ctx, sid, "")
-			if ferr != nil {
-				stats.Errors = append(stats.Errors, fmt.Sprintf("扫描[%s]失败: %v", sInfo.Name, ferr))
-				continue
-			}
-			for _, it := range items {
-				if it.SiteID == 0 {
-					it.SiteID = sid
+			wg.Add(1)
+			go func(siteID int64) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
 				}
-				if it.SiteName == "" {
-					it.SiteName = sInfo.Name
+				tLevel := tiers.TierOfSite(siteID)
+				sInfo := tiers.ByID[siteID]
+				items, ferr := p.api.FetchSiteResources(ctx, siteID, "")
+				if ferr != nil {
+					feedMu.Lock()
+					stats.Errors = append(stats.Errors, fmt.Sprintf("扫描[%s]失败: %v", sInfo.Name, ferr))
+					feedMu.Unlock()
+					return
 				}
-				if it.SiteDomain == "" {
-					it.SiteDomain = sInfo.Domain
+				local := make([]taggedTorrent, 0, len(items))
+				for _, it := range items {
+					if it.SiteID == 0 {
+						it.SiteID = siteID
+					}
+					if it.SiteName == "" {
+						it.SiteName = sInfo.Name
+					}
+					if it.SiteDomain == "" {
+						it.SiteDomain = sInfo.Domain
+					}
+					local = append(local, taggedTorrent{Tier: tLevel, Site: sInfo, Tor: it})
 				}
-				feedPool = append(feedPool, taggedTorrent{Tier: tLevel, Site: sInfo, Tor: it})
-			}
+				feedMu.Lock()
+				feedPool = append(feedPool, local...)
+				feedMu.Unlock()
+			}(sid)
 		}
+		wg.Wait()
 		stats.FeedTorrents = len(feedPool)
 	}
 
@@ -391,6 +408,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 	var notifyLines []string
 	coldProbeUsed := 0
+	tickStarted := time.Now()
 
 	for _, s := range eligible {
 		if ctx.Err() != nil {
@@ -436,9 +454,12 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		needSearch := false
 
 		if rec.Mode == ModeChasing {
-			// A. 用首页流候选匹配 + L1 验真
+			// A. 用首页流候选匹配 + 新鲜度校验 + L1 验真
 			var matched []matchedCandidate
 			for _, ft := range feedPool {
+				if !isFreshChasingTorrent(ft.Tor, cfg, now) {
+					continue
+				}
 				watchKeys := matchTorrentToSubscribe(s, meta, ft.Tor)
 				if len(watchKeys) == 0 {
 					continue
@@ -454,15 +475,16 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				})
 			}
 
-			// B. 若首页流未命中且当前无时钟，在限额内对有缺集/已上映的订阅做一次冷启动关键词补充探测
+			// B. 仅对尚无已入库集的新订阅，在限额与时间预算（15s）内做冷启动补充探测
 			if scanFeeds && len(matched) == 0 && len(rec.Watches) == 0 &&
 				coldProbeUsed < cfg.ColdProbeMaxPerRun &&
+				time.Since(tickStarted) < 15*time.Second &&
 				shouldColdProbe(s, meta, rec, cfg, now) {
 				coldProbeUsed++
 				stats.ColdProbes++
 				rec.LastColdProbeAt = now.Unix()
 				routesDirty = true
-				probeItems := p.runColdProbe(ctx, s, meta, tiers)
+				probeItems := p.runColdProbe(ctx, s, meta, tiers, cfg, now)
 				matched = append(matched, probeItems...)
 			}
 
@@ -849,7 +871,7 @@ func (p *Plugin) resolveMetasConcurrent(ctx context.Context, subs []*SubscribeRe
 	return out
 }
 
-func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution) []matchedCandidate {
+func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution, cfg Config, now time.Time) []matchedCandidate {
 	kw := strings.TrimSpace(sub.IMDBID)
 	if kw == "" && meta != nil && strings.TrimSpace(meta.IMDBID) != "" {
 		kw = strings.TrimSpace(meta.IMDBID)
@@ -882,6 +904,9 @@ func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *M
 				}
 				if it.SiteDomain == "" {
 					it.SiteDomain = sInfo.Domain
+				}
+				if !isFreshChasingTorrent(it, cfg, now) {
+					continue
 				}
 				wks := matchTorrentToSubscribe(sub, meta, it)
 				if len(wks) == 0 || !passSubscribeLocalFilter(sub, it) {
@@ -1083,11 +1108,24 @@ func matchTorrentToSubscribe(sub *SubscribeRecord, meta *MediaMeta, tor TorrentR
 	}
 
 	if isPack || (torSeason > 0 && (targetSeason == 0 || torSeason == targetSeason)) {
-		if sub.LackEpisode > 0 || len(sub.CompletedEpisodes) == 0 {
+		// 已有已入库集数的连载剧，不再把无具体集号的旧整季包当成新集触发升级
+		if len(sub.CompletedEpisodes) == 0 && sub.LackEpisode > 0 {
 			return []string{"season"}
 		}
 	}
 	return nil
+}
+
+func isFreshChasingTorrent(tor TorrentResource, cfg Config, now time.Time) bool {
+	if cfg.MaxChasingTorrentDays <= 0 {
+		return true
+	}
+	pubUnix := parseTorrentPubDateUnix(tor.PubDate, now.Location())
+	if pubUnix <= 0 {
+		return true
+	}
+	maxAgeSec := int64(cfg.MaxChasingTorrentDays) * 24 * 3600
+	return now.Unix()-pubUnix <= maxAgeSec
 }
 
 func parseTorrentSeasonEpisodes(title, desc string) (season int, episodes []int, isPack bool) {
@@ -1096,7 +1134,7 @@ func parseTorrentSeasonEpisodes(title, desc string) (season int, episodes []int,
 		season, _ = strconv.Atoi(m[1])
 		s, _ := strconv.Atoi(m[2])
 		e, _ := strconv.Atoi(m[3])
-		if s > 0 && e >= s && e-s <= 200 {
+		if s > 0 && e >= s && e-s <= 2000 {
 			for i := s; i <= e; i++ {
 				episodes = append(episodes, i)
 			}
@@ -1117,7 +1155,7 @@ func parseTorrentSeasonEpisodes(title, desc string) (season int, episodes []int,
 	if m := reEpRange.FindStringSubmatch(text); len(m) == 3 {
 		s, _ := strconv.Atoi(m[1])
 		e, _ := strconv.Atoi(m[2])
-		if s > 0 && e >= s && e-s <= 200 {
+		if s > 0 && e >= s && e-s <= 2000 {
 			for i := s; i <= e; i++ {
 				episodes = append(episodes, i)
 			}
@@ -1225,6 +1263,10 @@ func isMinSeedersReject(c DecisionCandidate) bool {
 
 func shouldColdProbe(sub *SubscribeRecord, meta *MediaMeta, rec *RouteRecord, cfg Config, now time.Time) bool {
 	if rec.LastColdProbeAt > 0 && now.Unix()-rec.LastColdProbeAt < int64(cfg.ColdProbeCooldownHours)*3600 {
+		return false
+	}
+	// 已有入库集数的连载剧交由 6 站最新流自动捕获新集，避免关键词探测反复翻出老合集包
+	if normalizeMediaType(sub.Type) == "电视剧" && len(sub.CompletedEpisodes) > 0 {
 		return false
 	}
 	today := now.Format("2006-01-02")

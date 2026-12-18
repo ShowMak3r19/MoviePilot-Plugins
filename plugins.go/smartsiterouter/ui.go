@@ -277,6 +277,7 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 						{Key: "strict_two_stage", Label: "严格两段升级", Type: "boolean", Default: true, Help: "开启后即使仅 Tier 3 独发也先给 Tier 1 等 4h → Tier 2 等 6h（合计 10h）再放开全站；关闭则 4h 后直跳全站"},
 						{Key: "use_torrent_pubdate", Label: "参考种子真实发种时间", Type: "boolean", Default: true, Help: "结合种子 pubdate 校准首次出现时间，减少 20 分钟扫描周期误差"},
 						{Key: "min_tier1_grace_minutes", Label: "新订阅观众保护期（分钟）", Type: "number", Default: 15, Help: "新建订阅至少在 Tier 1 停留此时长，确保首搜先查观众站"},
+						{Key: "max_chasing_torrent_days", Label: "追新种子最大新鲜天数", Type: "number", Default: 14, Help: "超过该天数的历史归档老种不会触发追新倒计时（0=不限）"},
 						{Key: "trigger_search_on_upgrade", Label: "升级/放宽后立即补搜", Type: "boolean", Default: true, Help: "梯队放开或卸下做种门槛后立刻调用订阅补搜"},
 						{Key: "old_tv_days", Label: "老剧完结天数阈值", Type: "number", Default: 90, Help: "TMDB 状态已完结且末集播出超过该天数判为老剧"},
 						{Key: "old_movie_days", Label: "老电影上映天数阈值", Type: "number", Default: 180, Help: "上映超过该天数判为老电影"},
