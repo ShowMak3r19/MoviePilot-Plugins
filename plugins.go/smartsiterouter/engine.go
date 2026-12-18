@@ -545,6 +545,9 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		// 检查是否需要实际变更
 		sitesChanged := !sameInt64Set(s.Sites, targetSites)
 		groupsChanged := !sameStringSlice(s.FilterGroups, targetGroups)
+		planSig := buildAuditPlanSignature(rec, targetTier, targetSites, targetGroups)
+		planChanged := rec.LastAuditedPlanSig != planSig
+
 		rec.PlannedTier = targetTier
 		rec.PlannedSites = append([]int64(nil), targetSites...)
 		rec.PlannedFilterGroups = append([]string(nil), targetGroups...)
@@ -554,10 +557,14 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		routesDirty = true
 
 		if !sitesChanged && !groupsChanged {
-			if !cfg.DryRun {
+			if cfg.DryRun && planChanged && len(rec.Watches) > 0 {
+				rec.LastAuditedPlanSig = planSig
+				p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), targetTier.Label()+"（线索更新）", statusNote)
+			} else if !cfg.DryRun {
 				rec.AppliedTier = targetTier
 				rec.AppliedSites = append([]int64(nil), targetSites...)
 				rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+				rec.LastAuditedPlanSig = planSig
 			}
 			continue
 		}
@@ -565,9 +572,12 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		actionDesc := describeTransition(s, rec, targetTier, targetSites, targetGroups, tiers)
 		if cfg.DryRun {
 			stats.ChangesPlanned++
-			p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), actionDesc, statusNote)
-			if cfg.Notify && cfg.NotifyInDryRun {
-				notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+			if planChanged {
+				rec.LastAuditedPlanSig = planSig
+				p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), actionDesc, statusNote)
+				if cfg.Notify && cfg.NotifyInDryRun {
+					notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+				}
 			}
 			continue
 		}
@@ -594,6 +604,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		rec.AppliedTier = targetTier
 		rec.AppliedSites = append([]int64(nil), targetSites...)
 		rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+		rec.LastAuditedPlanSig = planSig
 		if rec.Mode == ModeOld && containsString(targetGroups, cfg.OldMinSeedersProfile) && rec.MinSeedersAppliedAt == 0 {
 			rec.MinSeedersAppliedAt = now.Unix()
 		}
@@ -1390,6 +1401,55 @@ func describeTransition(sub *SubscribeRecord, rec *RouteRecord, targetTier TierL
 		return targetTier.Label()
 	}
 	return strings.Join(parts, "；")
+}
+
+// buildAuditPlanSignature 生成结构化状态签名（不含每分钟递减的倒计时文本），防止观察模式反复刷屏。
+func buildAuditPlanSignature(rec *RouteRecord, targetTier TierLevel, targetSites []int64, targetGroups []string) string {
+	var b strings.Builder
+	b.WriteString(string(rec.Mode))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(int(targetTier)))
+	b.WriteByte('|')
+	sCopy := append([]int64(nil), targetSites...)
+	sort.Slice(sCopy, func(i, j int) bool { return sCopy[i] < sCopy[j] })
+	for i, id := range sCopy {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	b.WriteByte('|')
+	b.WriteString(strings.Join(targetGroups, ","))
+	b.WriteByte('|')
+	if rec.OldFallbackRelaxed {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteByte('|')
+	if len(rec.Watches) > 0 {
+		wks := make([]string, 0, len(rec.Watches))
+		for k := range rec.Watches {
+			wks = append(wks, k)
+		}
+		sort.Strings(wks)
+		for _, k := range wks {
+			w := rec.Watches[k]
+			if w == nil {
+				continue
+			}
+			b.WriteString(k)
+			b.WriteByte(':')
+			b.WriteString(w.Tier2Site)
+			b.WriteByte('/')
+			b.WriteString(w.Tier3Site)
+			if w.Tier2EnteredAt > 0 {
+				b.WriteString("/t2")
+			}
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
 }
 
 // ==================== 字符串与时间工具 ====================

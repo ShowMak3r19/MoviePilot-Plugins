@@ -3,13 +3,13 @@ package main
 const (
 	pluginID      = "SmartSiteRouter"
 	pluginName    = "智能梯队选站"
-	pluginVersion = "1.0.1"
+	pluginVersion = "1.0.2"
 
 	defaultMPAPIURL  = "http://127.0.0.1:13000"
 	defaultTMDBBase  = "https://api.themoviedb.org/3"
 	minWatchSec      = 5
 	maxWatchSec      = 60
-	maxAuditRecords  = 200
+	maxAuditRecords  = 1000
 	defaultGraceMins = 15
 
 	kvRoutes = "routes"
@@ -226,6 +226,7 @@ type RouteRecord struct {
 	StatusNote          string    `json:"status_note,omitempty"`
 	NextTransitionAt    int64     `json:"next_transition_at,omitempty"`
 	ManualOverrideTier  TierLevel `json:"manual_override_tier,omitempty"`
+	LastAuditedPlanSig  string    `json:"last_audited_plan_sig,omitempty"`
 
 	// 追新单集/电影时钟与探测节流
 	Watches         map[string]*EpisodeWatch `json:"watches,omitempty"`

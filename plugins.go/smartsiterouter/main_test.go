@@ -627,3 +627,71 @@ func TestLongRunningDonghuaIgnoresOldPacksAndWideRanges(t *testing.T) {
 		t.Fatalf("expected E251 watch to be recorded, got %+v", rec.Watches)
 	}
 }
+
+func TestDryRunAuditDeduplication(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 22, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.subs[801] = &SubscribeRecord{
+		ID:            801,
+		Name:          "测试观察去重剧",
+		Type:          "电视剧",
+		Season:        intPtr(1),
+		TotalEpisode:  12,
+		LackEpisode:   8,
+		State:         "R",
+		MediaCategory: "日韩剧",
+		Sites:         nil, // 与 Tier1 不同，观察模式每轮都会拟议改站
+	}
+	mock.metas[801] = &MediaMeta{Type: "电视剧", Title: "测试观察去重剧", Status: "Returning Series"}
+
+	p := newTestPlugin(mock, t0, true)
+	ctx := context.Background()
+
+	// 1. 首轮：记录 1 条初始拟议
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	if got := len(p.store.ReadAudit(ctx)); got != 1 {
+		t.Fatalf("tick1 expected 1 audit entry, got %d", got)
+	}
+
+	// 2. 20 分钟后无新线索：必须去重，不能重复刷屏
+	p.nowFunc = func() time.Time { return t0.Add(20 * time.Minute) }
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if got := len(p.store.ReadAudit(ctx)); got != 1 {
+		t.Fatalf("tick2 unchanged plan must not add audit entry, got %d", got)
+	}
+
+	// 3. 彩虹岛出了合规 E05：线索变化 → 新增 1 条记录（共 2 条）
+	tSight := t0.Add(40 * time.Minute)
+	p.nowFunc = func() time.Time { return tSight }
+	mock.feeds[4] = []TorrentResource{
+		{SiteID: 4, Title: "测试观察去重剧 S01E05 1080p WEB-DL 中字", Seeders: 10},
+	}
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick3 failed: %v", err)
+	}
+	if got := len(p.store.ReadAudit(ctx)); got != 2 {
+		t.Fatalf("tick3 new sighting expected 2 audit entries, got %d", got)
+	}
+
+	// 4. 再过 20 分钟（仅倒计时减少，未升级）：仍保持 2 条不刷屏
+	p.nowFunc = func() time.Time { return tSight.Add(20 * time.Minute) }
+	if _, err := p.RunTick(ctx, false); err != nil {
+		t.Fatalf("tick4 failed: %v", err)
+	}
+	if got := len(p.store.ReadAudit(ctx)); got != 2 {
+		t.Fatalf("tick4 countdown tick must not add audit entry, got %d", got)
+	}
+
+	// 5. 满 4 小时拟升 Tier 2：梯队实质变化 → 新增第 3 条记录
+	p.nowFunc = func() time.Time { return tSight.Add(4*time.Hour + 5*time.Minute) }
+	if _, err := p.RunTick(ctx, false); err != nil {
+		t.Fatalf("tick5 failed: %v", err)
+	}
+	if got := len(p.store.ReadAudit(ctx)); got != 3 {
+		t.Fatalf("tick5 escalation to Tier2 expected 3 audit entries, got %d", got)
+	}
+}
