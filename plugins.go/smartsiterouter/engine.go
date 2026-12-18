@@ -1,0 +1,1672 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+	"github.com/ShowMak3r19/MoviePilot-Plugins/plugins.go/internal/webui"
+)
+
+// TickStats 汇总单次巡检结果。
+type TickStats struct {
+	TotalSubs       int
+	ManagedSubs     int
+	ChasingSubs     int
+	OldSubs         int
+	FeedTorrents    int
+	ColdProbes      int
+	VerifiedMatches int
+	ChangesApplied  int
+	ChangesPlanned  int
+	Errors          []string
+}
+
+var (
+	reSeasonRangeEp = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,3})\s*[-~]\s*E?(\d{1,3})\b`)
+	reSeasonEp      = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,3})\b`)
+	reSeasonOnly    = regexp.MustCompile(`(?i)\bS(\d{1,2})\b`)
+	reEpRange       = regexp.MustCompile(`(?i)(?:\bEP?|第)\s*(\d{1,3})\s*[-~至到]\s*(?:EP?)?(\d{1,3})\s*(?:集|话)?\b`)
+	reEpSingle      = regexp.MustCompile(`(?i)(?:\bEP\s*(\d{1,3})\b|第\s*(\d{1,3})\s*(?:集|话))`)
+	reYear4         = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
+	reCompletePack  = regexp.MustCompile(`(?i)(?:complete|全\s*\d*\s*(?:集|话)|合集)`)
+	reNormStrip     = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+)
+
+// ResolveTiers 按配置将所有启用站点归入三档梯队。
+func ResolveTiers(sites []SiteInfo, cfg Config) *TierResolution {
+	res := &TierResolution{
+		ByID: map[int64]SiteInfo{},
+	}
+	t1Tokens := toLowerSet(webui.SplitCSV(cfg.Tier1Sites))
+	t2Tokens := toLowerSet(webui.SplitCSV(cfg.Tier2Sites))
+
+	sorted := append([]SiteInfo(nil), sites...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Pri != sorted[j].Pri {
+			return sorted[i].Pri < sorted[j].Pri
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	for _, s := range sorted {
+		if !s.IsActive || s.ID <= 0 {
+			continue
+		}
+		res.AllActive = append(res.AllActive, s)
+		res.ByID[s.ID] = s
+		switch {
+		case matchSiteTokens(s, t1Tokens):
+			res.Tier1IDs = append(res.Tier1IDs, s.ID)
+		case matchSiteTokens(s, t2Tokens):
+			res.Tier2IDs = append(res.Tier2IDs, s.ID)
+		default:
+			res.Tier3IDs = append(res.Tier3IDs, s.ID)
+		}
+	}
+	res.Tier2Set = append(append([]int64(nil), res.Tier1IDs...), res.Tier2IDs...)
+	return res
+}
+
+func matchSiteTokens(s SiteInfo, tokens map[string]bool) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	idStr := strconv.FormatInt(s.ID, 10)
+	dom := strings.ToLower(strings.TrimSpace(s.Domain))
+	name := strings.ToLower(strings.TrimSpace(s.Name))
+	if tokens[idStr] || (dom != "" && tokens[dom]) || (name != "" && tokens[name]) {
+		return true
+	}
+	for tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		if dom != "" && (strings.HasSuffix(dom, "."+tok) || strings.Contains(dom, tok)) {
+			return true
+		}
+		if name != "" && strings.Contains(name, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifySubscribeMode 根据 TMDB 元数据判定订阅处于「追新态」还是「老资源态」。
+func ClassifySubscribeMode(sub *SubscribeRecord, meta *MediaMeta, cfg Config, now time.Time) (RouteMode, string) {
+	mt := normalizeMediaType(sub.Type)
+	today := now.UTC()
+
+	if mt == "电影" {
+		if meta != nil {
+			if dt, ok := parseFlexDate(meta.ReleaseDate); ok {
+				ageDays := int(today.Sub(dt).Hours() / 24)
+				if ageDays > cfg.OldMovieDays {
+					return ModeOld, fmt.Sprintf("上映已 %d 天 (>%d天)", ageDays, cfg.OldMovieDays)
+				}
+				return ModeChasing, fmt.Sprintf("新上映/待上映电影 (%s)", meta.ReleaseDate)
+			}
+		}
+		if y, err := strconv.Atoi(extractYearStr(sub.Year)); err == nil && y > 1900 {
+			if now.Year()-y >= 2 {
+				return ModeOld, fmt.Sprintf("老片年份 %d", y)
+			}
+		}
+		return ModeChasing, "新片追新"
+	}
+
+	// 剧集判定
+	if meta != nil {
+		st := strings.ToLower(strings.TrimSpace(meta.Status))
+		ended := st == "ended" || st == "canceled" || st == "cancelled"
+		hasNext := strings.TrimSpace(meta.NextAirDate) != ""
+		refDate := nonEmptyOr(meta.SeasonLastAirDate, meta.LastAirDate)
+		if ended && !hasNext && refDate != "" {
+			if dt, ok := parseFlexDate(refDate); ok {
+				ageDays := int(today.Sub(dt).Hours() / 24)
+				if ageDays > cfg.OldTVDays {
+					return ModeOld, fmt.Sprintf("已完结 %d 天 (>%d天)", ageDays, cfg.OldTVDays)
+				}
+				return ModeChasing, fmt.Sprintf("近期完结 %d 天内 (%s)", ageDays, refDate)
+			}
+		}
+		if !ended {
+			return ModeChasing, fmt.Sprintf("连载追新 (%s)", nonEmptyOr(meta.Status, "在播"))
+		}
+		if refDate != "" {
+			return ModeChasing, fmt.Sprintf("在追季 (%s)", refDate)
+		}
+	}
+	if y, err := strconv.Atoi(extractYearStr(sub.Year)); err == nil && y > 1900 {
+		if now.Year()-y >= 3 {
+			return ModeOld, fmt.Sprintf("早期剧集 %d（无TMDB详情兜底）", y)
+		}
+	}
+	return ModeChasing, "剧集追新"
+}
+
+// EvaluateChasingTier 计算追新订阅的目标梯队与下次升级时间（严格两段制：Tier1 -> 4h -> Tier2 -> 6h -> Tier3）。
+func EvaluateChasingTier(
+	rec *RouteRecord,
+	sub *SubscribeRecord,
+	cfg Config,
+	now time.Time,
+) (TierLevel, int64, string) {
+	if rec.ManualOverrideTier >= Tier1 && rec.ManualOverrideTier <= Tier3 {
+		return rec.ManualOverrideTier, 0, fmt.Sprintf("手动指定 %s", rec.ManualOverrideTier.Label())
+	}
+
+	nowUnix := now.Unix()
+	t1Sec := int64(math.Round(cfg.Tier1WaitHours * 3600))
+	t2Sec := int64(math.Round(cfg.Tier2WaitHours * 3600))
+	graceSec := int64(cfg.MinTier1GraceMinutes) * 60
+	subCreated := parseSubscribeCreatedUnix(sub.Date)
+
+	// 清理已完成或在途下载的 Watch
+	if len(rec.Watches) > 0 && normalizeMediaType(sub.Type) == "电视剧" {
+		doneSet := make(map[int]bool, len(sub.CompletedEpisodes)+len(sub.InFlightEpisodes))
+		for _, ep := range sub.CompletedEpisodes {
+			doneSet[ep] = true
+		}
+		for _, ep := range sub.InFlightEpisodes {
+			doneSet[ep] = true
+		}
+		for k, w := range rec.Watches {
+			if w == nil {
+				delete(rec.Watches, k)
+				continue
+			}
+			if w.Episode > 0 && doneSet[w.Episode] {
+				delete(rec.Watches, k)
+			}
+		}
+		// 若全季无缺集也清空整季 Watch
+		if sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0 {
+			delete(rec.Watches, "season")
+		}
+	}
+
+	if len(rec.Watches) == 0 {
+		return Tier1, 0, "等待他站出现合规资源（保持观众站）"
+	}
+
+	bestTier := Tier1
+	var earliestNext int64
+	var notes []string
+
+	keys := make([]string, 0, len(rec.Watches))
+	for k := range rec.Watches {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		w := rec.Watches[k]
+		if w == nil {
+			continue
+		}
+		earliest := minPositiveInt64(w.Tier2FirstSeen, w.Tier3FirstSeen)
+		if earliest == 0 {
+			continue
+		}
+
+		t1ReadyAt := earliest + t1Sec
+		if subCreated > 0 && graceSec > 0 && t1ReadyAt < subCreated+graceSec {
+			t1ReadyAt = subCreated + graceSec
+		}
+
+		if nowUnix < t1ReadyAt {
+			rem := formatRemaining(t1ReadyAt - nowUnix)
+			src := nonEmptyOr(w.Tier2Site, w.Tier3Site)
+			notes = append(notes, fmt.Sprintf("%s 已见于[%s]，距升 Tier2 还剩 %s", watchLabel(w), src, rem))
+			if earliestNext == 0 || t1ReadyAt < earliestNext {
+				earliestNext = t1ReadyAt
+			}
+			continue
+		}
+
+		// 已满 Tier 1 等待期：进入 Tier 2
+		if w.Tier2EnteredAt == 0 {
+			w.Tier2EnteredAt = nowUnix
+		}
+		tierForWatch := Tier2
+
+		if w.Tier3FirstSeen > 0 {
+			if !cfg.StrictTwoStage && w.Tier2FirstSeen == 0 {
+				tierForWatch = Tier3
+				notes = append(notes, fmt.Sprintf("%s 仅 Tier3[%s] 有源，已跳升全站", watchLabel(w), w.Tier3Site))
+			} else {
+				t2Base := maxInt64(w.Tier2EnteredAt, w.Tier3FirstSeen)
+				t2ReadyAt := t2Base + t2Sec
+				if nowUnix >= t2ReadyAt {
+					tierForWatch = Tier3
+					notes = append(notes, fmt.Sprintf("%s 等待 Tier2 满期，已升至全站[%s]", watchLabel(w), w.Tier3Site))
+				} else {
+					rem := formatRemaining(t2ReadyAt - nowUnix)
+					notes = append(notes, fmt.Sprintf("%s 处 Tier2，距升全站还剩 %s", watchLabel(w), rem))
+					if earliestNext == 0 || t2ReadyAt < earliestNext {
+						earliestNext = t2ReadyAt
+					}
+				}
+			}
+		} else {
+			notes = append(notes, fmt.Sprintf("%s 已升至 Tier2[%s]", watchLabel(w), w.Tier2Site))
+		}
+
+		if tierForWatch > bestTier {
+			bestTier = tierForWatch
+		}
+	}
+
+	note := "等待他站出现合规资源（保持观众站）"
+	if len(notes) > 0 {
+		if len(notes) > 2 {
+			note = strings.Join(notes[:2], "；") + fmt.Sprintf(" 等%d项", len(notes))
+		} else {
+			note = strings.Join(notes, "；")
+		}
+	}
+	return bestTier, earliestNext, note
+}
+
+// RunTick 执行完整的一轮巡检（站点流扫描 + 冷启动探测 + L1 验真 + 状态推进 + 老资源管理）。
+func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+
+	stats := TickStats{}
+	cfg := p.currentConfig()
+	now := p.now()
+
+	sites, err := p.api.ListSites(ctx)
+	if err != nil {
+		return stats, fmt.Errorf("获取站点列表失败: %w", err)
+	}
+	tiers := ResolveTiers(sites, cfg)
+	if len(tiers.Tier1IDs) == 0 {
+		return stats, fmt.Errorf("未匹配到任何 Tier 1 站点（当前配置: %s）", cfg.Tier1Sites)
+	}
+
+	subs, err := p.api.ListSubscribes(ctx)
+	if err != nil {
+		return stats, fmt.Errorf("获取订阅列表失败: %w", err)
+	}
+	stats.TotalSubs = len(subs)
+
+	globalGroups, _ := p.api.GetSubscribeFilterRuleGroups(ctx)
+	profiles, _ := p.api.GetFilterProfiles(ctx)
+	minSeedersProfileReady := hasEnabledPreFilterProfile(profiles, cfg.OldMinSeedersProfile)
+
+	excludeIDs := toLowerSet(webui.SplitCSV(cfg.ExcludeSubIDs))
+	excludeKWs := webui.SplitCSV(cfg.ExcludeKeywords)
+
+	// 1. 过滤需要纳管的活跃订阅
+	eligible := make([]*SubscribeRecord, 0, len(subs))
+	activeIDSet := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		if s == nil || s.ID <= 0 {
+			continue
+		}
+		activeIDSet[strconv.FormatInt(s.ID, 10)] = true
+		if !isEligibleSubscribe(s, cfg, excludeIDs, excludeKWs) {
+			continue
+		}
+		eligible = append(eligible, s)
+	}
+	stats.ManagedSubs = len(eligible)
+
+	// 2. 并发拉取/读取 TMDB 元数据（先命中 KV 缓存，过期才回源）
+	metaCache := p.store.ReadMetaCache(ctx)
+	metas := p.resolveMetasConcurrent(ctx, eligible, metaCache, now)
+
+	// 3. 分类新老订阅
+	chasingSubs := make([]*SubscribeRecord, 0, len(eligible))
+	subModes := make(map[int64]RouteMode, len(eligible))
+	subModeReasons := make(map[int64]string, len(eligible))
+	for _, s := range eligible {
+		mode, reason := ClassifySubscribeMode(s, metas[s.ID], cfg, now)
+		subModes[s.ID] = mode
+		subModeReasons[s.ID] = reason
+		if mode == ModeChasing {
+			stats.ChasingSubs++
+			chasingSubs = append(chasingSubs, s)
+		} else {
+			stats.OldSubs++
+		}
+	}
+
+	// 4. 扫描非 Tier 1 站点首页最新流（一轮仅 O(6) 请求）
+	type taggedTorrent struct {
+		Tier TierLevel
+		Site SiteInfo
+		Tor  TorrentResource
+	}
+	var feedPool []taggedTorrent
+	if scanFeeds && len(chasingSubs) > 0 {
+		nonT1 := append(append([]int64(nil), tiers.Tier2IDs...), tiers.Tier3IDs...)
+		for _, sid := range nonT1 {
+			if ctx.Err() != nil {
+				break
+			}
+			tLevel := tiers.TierOfSite(sid)
+			sInfo := tiers.ByID[sid]
+			items, ferr := p.api.FetchSiteResources(ctx, sid, "")
+			if ferr != nil {
+				stats.Errors = append(stats.Errors, fmt.Sprintf("扫描[%s]失败: %v", sInfo.Name, ferr))
+				continue
+			}
+			for _, it := range items {
+				if it.SiteID == 0 {
+					it.SiteID = sid
+				}
+				if it.SiteName == "" {
+					it.SiteName = sInfo.Name
+				}
+				if it.SiteDomain == "" {
+					it.SiteDomain = sInfo.Domain
+				}
+				feedPool = append(feedPool, taggedTorrent{Tier: tLevel, Site: sInfo, Tor: it})
+			}
+		}
+		stats.FeedTorrents = len(feedPool)
+	}
+
+	// 5. 加载持久化路由表并推进每个订阅
+	routes := p.store.ReadRoutes(ctx)
+	routesDirty := false
+	for sidStr := range routes {
+		if !activeIDSet[sidStr] {
+			delete(routes, sidStr)
+			routesDirty = true
+		}
+	}
+
+	var notifyLines []string
+	coldProbeUsed := 0
+
+	for _, s := range eligible {
+		if ctx.Err() != nil {
+			break
+		}
+		sidStr := strconv.FormatInt(s.ID, 10)
+		rec := routes[sidStr]
+		if rec == nil {
+			rec = &RouteRecord{
+				SubscribeID: s.ID,
+				Watches:     map[string]*EpisodeWatch{},
+			}
+			routes[sidStr] = rec
+			routesDirty = true
+		}
+		if rec.Watches == nil {
+			rec.Watches = map[string]*EpisodeWatch{}
+		}
+		if !rec.BaselineSaved {
+			rec.OrigSites = append([]int64(nil), s.Sites...)
+			rec.OrigFilterGroups = append([]string(nil), s.FilterGroups...)
+			rec.BaselineSaved = true
+			routesDirty = true
+		}
+
+		rec.Title = s.Name
+		rec.Year = s.Year
+		rec.Type = normalizeMediaType(s.Type)
+		if s.Season != nil {
+			rec.Season = *s.Season
+		}
+		rec.Category = s.MediaCategory
+		rec.Mode = subModes[s.ID]
+		rec.ModeReason = subModeReasons[s.ID]
+		rec.Managed = true
+		meta := metas[s.ID]
+
+		var targetTier TierLevel
+		var targetSites []int64
+		var targetGroups []string
+		var nextTrans int64
+		var statusNote string
+		needSearch := false
+
+		if rec.Mode == ModeChasing {
+			// A. 用首页流候选匹配 + L1 验真
+			var matched []matchedCandidate
+			for _, ft := range feedPool {
+				watchKeys := matchTorrentToSubscribe(s, meta, ft.Tor)
+				if len(watchKeys) == 0 {
+					continue
+				}
+				if !passSubscribeLocalFilter(s, ft.Tor) {
+					continue
+				}
+				matched = append(matched, matchedCandidate{
+					Tier:      ft.Tier,
+					Site:      ft.Site,
+					Tor:       ft.Tor,
+					WatchKeys: watchKeys,
+				})
+			}
+
+			// B. 若首页流未命中且当前无时钟，在限额内对有缺集/已上映的订阅做一次冷启动关键词补充探测
+			if scanFeeds && len(matched) == 0 && len(rec.Watches) == 0 &&
+				coldProbeUsed < cfg.ColdProbeMaxPerRun &&
+				shouldColdProbe(s, meta, rec, cfg, now) {
+				coldProbeUsed++
+				stats.ColdProbes++
+				rec.LastColdProbeAt = now.Unix()
+				routesDirty = true
+				probeItems := p.runColdProbe(ctx, s, meta, tiers)
+				matched = append(matched, probeItems...)
+			}
+
+			// C. 调用 MP-Go 原生 ruletest/pk 过 L1 规则验真
+			if len(matched) > 0 {
+				profName := resolvePrimaryProfileName(s, globalGroups, profiles)
+				passed := p.verifyCandidatesWithPK(ctx, s.ID, profName, matched)
+				stats.VerifiedMatches += len(passed)
+				for _, mc := range passed {
+					recordWatchSighting(rec, mc, cfg, now)
+					routesDirty = true
+				}
+			}
+
+			// D. 推进两段倒计时并算出目标梯队
+			prevTier := rec.AppliedTier
+			if prevTier == 0 {
+				prevTier = inferCurrentTier(s.Sites, tiers)
+			}
+			targetTier, nextTrans, statusNote = EvaluateChasingTier(rec, s, cfg, now)
+			targetSites = tiers.TargetSitesForTier(targetTier)
+			targetGroups = append([]string(nil), rec.OrigFilterGroups...)
+			if targetTier > prevTier && prevTier > 0 {
+				needSearch = cfg.TriggerSearchOnUpgrade
+			}
+		} else {
+			// 老资源：全站放开 + 叠加最低做种前置规则 + 检查连续无源兜底
+			targetTier = Tier3
+			targetSites = []int64{}
+			targetGroups = append([]string(nil), rec.OrigFilterGroups...)
+
+			if cfg.OldMinSeedersProfile != "" && minSeedersProfileReady {
+				if !rec.OldFallbackRelaxed && rec.MinSeedersAppliedAt > 0 && cfg.OldEmptyRoundsFallback > 0 {
+					if dec, derr := p.api.GetSubscribeDecisions(ctx, s.ID); derr == nil && dec != nil {
+						if shouldRelaxOldMinSeeders(dec, rec.MinSeedersAppliedAt, cfg.OldEmptyRoundsFallback) {
+							rec.OldFallbackRelaxed = true
+							routesDirty = true
+							needSearch = cfg.TriggerSearchOnUpgrade
+							statusNote = fmt.Sprintf("连续 %d 轮因做种门槛无源，已自动卸下[%s]兜底", cfg.OldEmptyRoundsFallback, cfg.OldMinSeedersProfile)
+						}
+					}
+				}
+				if !rec.OldFallbackRelaxed {
+					baseGroups := rec.OrigFilterGroups
+					if len(baseGroups) == 0 {
+						baseGroups = globalGroups
+					}
+					targetGroups = appendUniqueString(baseGroups, cfg.OldMinSeedersProfile)
+					statusNote = fmt.Sprintf("老资源全站 + 叠加[%s]", cfg.OldMinSeedersProfile)
+				}
+			} else if cfg.OldMinSeedersProfile != "" && !minSeedersProfileReady {
+				statusNote = fmt.Sprintf("老资源全站（前置规则[%s]未创建）", cfg.OldMinSeedersProfile)
+			} else {
+				statusNote = "老资源全站"
+			}
+		}
+
+		// 检查是否需要实际变更
+		sitesChanged := !sameInt64Set(s.Sites, targetSites)
+		groupsChanged := !sameStringSlice(s.FilterGroups, targetGroups)
+		rec.PlannedTier = targetTier
+		rec.PlannedSites = append([]int64(nil), targetSites...)
+		rec.PlannedFilterGroups = append([]string(nil), targetGroups...)
+		rec.NextTransitionAt = nextTrans
+		rec.StatusNote = statusNote
+		rec.UpdatedAt = now.Unix()
+		routesDirty = true
+
+		if !sitesChanged && !groupsChanged {
+			if !cfg.DryRun {
+				rec.AppliedTier = targetTier
+				rec.AppliedSites = append([]int64(nil), targetSites...)
+				rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+			}
+			continue
+		}
+
+		actionDesc := describeTransition(s, rec, targetTier, targetSites, targetGroups, tiers)
+		if cfg.DryRun {
+			stats.ChangesPlanned++
+			p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), actionDesc, statusNote)
+			if cfg.Notify && cfg.NotifyInDryRun {
+				notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+			}
+			continue
+		}
+
+		// 正式执行增量 PATCH（只改 sites / filter_groups，绝不覆盖运行态字段）
+		patch := map[string]any{}
+		if sitesChanged {
+			if targetSites == nil {
+				targetSites = []int64{}
+			}
+			patch["sites"] = targetSites
+		}
+		if groupsChanged {
+			if targetGroups == nil {
+				targetGroups = []string{}
+			}
+			patch["filter_groups"] = targetGroups
+		}
+		if uerr := p.api.UpdateSubscribe(ctx, s.ID, patch); uerr != nil {
+			stats.Errors = append(stats.Errors, fmt.Sprintf("更新 #%d %s 失败: %v", s.ID, s.Name, uerr))
+			continue
+		}
+		stats.ChangesApplied++
+		rec.AppliedTier = targetTier
+		rec.AppliedSites = append([]int64(nil), targetSites...)
+		rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+		if rec.Mode == ModeOld && containsString(targetGroups, cfg.OldMinSeedersProfile) && rec.MinSeedersAppliedAt == 0 {
+			rec.MinSeedersAppliedAt = now.Unix()
+		}
+		if needSearch {
+			_ = p.api.ForceSearchSubscribe(ctx, s.ID)
+		}
+		p.recordAudit(ctx, "正式", s.ID, formatSubTitle(s), actionDesc, statusNote)
+		if cfg.Notify {
+			notifyLines = append(notifyLines, fmt.Sprintf("- `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+		}
+	}
+
+	if routesDirty {
+		_ = p.store.UpdateRoutes(ctx, func(m map[string]*RouteRecord) bool {
+			for k := range m {
+				delete(m, k)
+			}
+			for k, v := range routes {
+				m[k] = v
+			}
+			return true
+		})
+	}
+
+	if len(notifyLines) > 0 && cfg.Notify {
+		title := "智能梯队选站状态变更"
+		if cfg.DryRun {
+			title = "[观察模式] 智能梯队选站拟议变更"
+		}
+		if len(notifyLines) > 15 {
+			extra := len(notifyLines) - 15
+			notifyLines = append(notifyLines[:15], fmt.Sprintf("... 另有 %d 条变更请在插件面板查看", extra))
+		}
+		_ = p.api.SendNotify(ctx, pluginsdk.NotifyMessageRequest{
+			Title: title,
+			Text:  strings.Join(notifyLines, "\n"),
+		})
+	}
+
+	summary := fmt.Sprintf("纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，正式变更 %d / 观察拟议 %d",
+		stats.ManagedSubs, stats.ChasingSubs, stats.OldSubs, stats.FeedTorrents, stats.VerifiedMatches, stats.ChangesApplied, stats.ChangesPlanned)
+	p.mu.Lock()
+	p.lastRun = now.Format("2006-01-02 15:04:05")
+	p.lastSummary = summary
+	p.mu.Unlock()
+
+	return stats, nil
+}
+
+// HandleNewSubscribeFast 在新建订阅 60 秒冷静期内快速收紧追新订阅至 Tier 1。
+func (p *Plugin) HandleNewSubscribeFast(ctx context.Context, sub *SubscribeRecord) {
+	cfg := p.currentConfig()
+	if !cfg.Enabled || sub == nil || sub.ID <= 0 {
+		return
+	}
+	excludeIDs := toLowerSet(webui.SplitCSV(cfg.ExcludeSubIDs))
+	excludeKWs := webui.SplitCSV(cfg.ExcludeKeywords)
+	if !isEligibleSubscribe(sub, cfg, excludeIDs, excludeKWs) {
+		return
+	}
+	if _, exists := p.store.GetRoute(ctx, sub.ID); exists {
+		return
+	}
+
+	sites, err := p.api.ListSites(ctx)
+	if err != nil {
+		return
+	}
+	tiers := ResolveTiers(sites, cfg)
+	if len(tiers.Tier1IDs) == 0 {
+		return
+	}
+	meta, _ := p.api.FetchMediaMeta(ctx, sub)
+	mode, reason := ClassifySubscribeMode(sub, meta, cfg, p.now())
+
+	rec := &RouteRecord{
+		SubscribeID:      sub.ID,
+		Title:            sub.Name,
+		Year:             sub.Year,
+		Type:             normalizeMediaType(sub.Type),
+		Category:         sub.MediaCategory,
+		Mode:             mode,
+		ModeReason:       reason,
+		BaselineSaved:    true,
+		OrigSites:        append([]int64(nil), sub.Sites...),
+		OrigFilterGroups: append([]string(nil), sub.FilterGroups...),
+		Watches:          map[string]*EpisodeWatch{},
+		Managed:          true,
+		UpdatedAt:        p.now().Unix(),
+	}
+	if sub.Season != nil {
+		rec.Season = *sub.Season
+	}
+
+	if mode == ModeChasing {
+		t1Sites := tiers.TargetSitesForTier(Tier1)
+		rec.PlannedTier = Tier1
+		rec.PlannedSites = t1Sites
+		rec.PlannedFilterGroups = append([]string(nil), sub.FilterGroups...)
+		rec.StatusNote = "新订阅极速锁定 Tier 1（观众）"
+		if !sameInt64Set(sub.Sites, t1Sites) {
+			if cfg.DryRun {
+				p.recordAudit(ctx, "观察", sub.ID, formatSubTitle(sub), "新订阅拟锁定 Tier 1(观众)", reason)
+			} else if p.api.UpdateSubscribe(ctx, sub.ID, map[string]any{"sites": t1Sites}) == nil {
+				rec.AppliedTier = Tier1
+				rec.AppliedSites = t1Sites
+				p.recordAudit(ctx, "正式", sub.ID, formatSubTitle(sub), "新订阅极速锁定 Tier 1(观众)", reason)
+			}
+		} else {
+			rec.AppliedTier = Tier1
+			rec.AppliedSites = t1Sites
+		}
+	}
+
+	_ = p.store.UpdateRoutes(ctx, func(m map[string]*RouteRecord) bool {
+		m[strconv.FormatInt(sub.ID, 10)] = rec
+		return true
+	})
+}
+
+// RestoreAllBaselines 将所有曾被正式修改的订阅无损还原至接管前的 sites 与 filter_groups。
+func (p *Plugin) RestoreAllBaselines(ctx context.Context) (int, error) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+
+	routes := p.store.ReadRoutes(ctx)
+	restored := 0
+	for _, rec := range routes {
+		if rec == nil || !rec.BaselineSaved || rec.AppliedTier == 0 {
+			continue
+		}
+		origSites := rec.OrigSites
+		if origSites == nil {
+			origSites = []int64{}
+		}
+		origGroups := rec.OrigFilterGroups
+		if origGroups == nil {
+			origGroups = []string{}
+		}
+		if err := p.api.UpdateSubscribe(ctx, rec.SubscribeID, map[string]any{
+			"sites":         origSites,
+			"filter_groups": origGroups,
+		}); err != nil {
+			continue
+		}
+		restored++
+		p.recordAudit(ctx, "正式", rec.SubscribeID, rec.Title, "还原原始站点与规则组", "管理员触发一键还原")
+	}
+	_ = p.store.ClearRoutes(ctx)
+	return restored, nil
+}
+
+// OverrideSubscribeTier 手动将单条订阅立即放开到指定梯队（0=清除手动覆盖）。
+func (p *Plugin) OverrideSubscribeTier(ctx context.Context, subID int64, tier TierLevel) (string, error) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+
+	sub, err := p.api.GetSubscribe(ctx, subID)
+	if err != nil || sub == nil {
+		return "", fmt.Errorf("未找到订阅 #%d", subID)
+	}
+	sites, err := p.api.ListSites(ctx)
+	if err != nil {
+		return "", err
+	}
+	tiers := ResolveTiers(sites, p.currentConfig())
+	cfg := p.currentConfig()
+
+	var msg string
+	_ = p.store.UpdateRoutes(ctx, func(m map[string]*RouteRecord) bool {
+		key := strconv.FormatInt(subID, 10)
+		rec := m[key]
+		if rec == nil {
+			rec = &RouteRecord{
+				SubscribeID:      sub.ID,
+				Title:            sub.Name,
+				Type:             normalizeMediaType(sub.Type),
+				BaselineSaved:    true,
+				OrigSites:        append([]int64(nil), sub.Sites...),
+				OrigFilterGroups: append([]string(nil), sub.FilterGroups...),
+				Watches:          map[string]*EpisodeWatch{},
+				Managed:          true,
+			}
+			m[key] = rec
+		}
+		rec.ManualOverrideTier = tier
+		rec.UpdatedAt = p.now().Unix()
+		if tier == 0 {
+			msg = fmt.Sprintf("已清除 #%d %s 的手动梯队覆盖，下轮巡检恢复自动托管", subID, sub.Name)
+			return true
+		}
+		targetSites := tiers.TargetSitesForTier(tier)
+		rec.PlannedTier = tier
+		rec.PlannedSites = targetSites
+		rec.StatusNote = fmt.Sprintf("手动指定 %s", tier.Label())
+		if !cfg.DryRun {
+			if uerr := p.api.UpdateSubscribe(ctx, subID, map[string]any{"sites": targetSites}); uerr == nil {
+				rec.AppliedTier = tier
+				rec.AppliedSites = targetSites
+				if tier >= Tier2 && cfg.TriggerSearchOnUpgrade {
+					_ = p.api.ForceSearchSubscribe(ctx, subID)
+				}
+			}
+		}
+		msg = fmt.Sprintf("已将 #%d %s 设为 %s", subID, sub.Name, tier.Label())
+		p.recordAudit(ctx, modeTag(cfg.DryRun), subID, formatSubTitle(sub), "手动切档 → "+tier.Label(), "面板手工触发")
+		return true
+	})
+	return msg, nil
+}
+
+// ==================== 内部辅助：匹配、探测、验真、决策检查 ====================
+
+type matchedCandidate struct {
+	Tier      TierLevel
+	Site      SiteInfo
+	Tor       TorrentResource
+	WatchKeys []string
+}
+
+func (p *Plugin) resolveMetasConcurrent(ctx context.Context, subs []*SubscribeRecord, cached map[string]*MediaMeta, now time.Time) map[int64]*MediaMeta {
+	out := make(map[int64]*MediaMeta, len(subs))
+	var needFetch []*SubscribeRecord
+	nowUnix := now.Unix()
+	const cacheTTL = 12 * 3600
+
+	for _, s := range subs {
+		key := metaCacheKey(s)
+		if m, ok := cached[key]; ok && m != nil && nowUnix-m.FetchedAt < cacheTTL {
+			out[s.ID] = m
+		} else {
+			needFetch = append(needFetch, s)
+		}
+	}
+	if len(needFetch) == 0 {
+		return out
+	}
+
+	var mu sync.Mutex
+	updated := false
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, s := range needFetch {
+		wg.Add(1)
+		go func(sub *SubscribeRecord) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			m, err := p.api.FetchMediaMeta(ctx, sub)
+			if err != nil || m == nil {
+				return
+			}
+			m.FetchedAt = nowUnix
+			mu.Lock()
+			out[sub.ID] = m
+			cached[metaCacheKey(sub)] = m
+			updated = true
+			mu.Unlock()
+		}(s)
+	}
+	wg.Wait()
+
+	if updated {
+		_ = p.store.UpdateMetaCache(ctx, func(m map[string]*MediaMeta) bool {
+			for k, v := range cached {
+				m[k] = v
+			}
+			return true
+		})
+	}
+	return out
+}
+
+func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution) []matchedCandidate {
+	kw := strings.TrimSpace(sub.IMDBID)
+	if kw == "" && meta != nil && strings.TrimSpace(meta.IMDBID) != "" {
+		kw = strings.TrimSpace(meta.IMDBID)
+	}
+	if kw == "" {
+		kw = strings.TrimSpace(nonEmptyOr(sub.Keyword, sub.Name))
+	}
+	if kw == "" {
+		return nil
+	}
+
+	var out []matchedCandidate
+	probeGroup := func(siteIDs []int64, tLevel TierLevel) {
+		for _, sid := range siteIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			sInfo := tiers.ByID[sid]
+			items, err := p.api.FetchSiteResources(ctx, sid, kw)
+			if err != nil || len(items) == 0 {
+				continue
+			}
+			foundInSite := false
+			for _, it := range items {
+				if it.SiteID == 0 {
+					it.SiteID = sid
+				}
+				if it.SiteName == "" {
+					it.SiteName = sInfo.Name
+				}
+				if it.SiteDomain == "" {
+					it.SiteDomain = sInfo.Domain
+				}
+				wks := matchTorrentToSubscribe(sub, meta, it)
+				if len(wks) == 0 || !passSubscribeLocalFilter(sub, it) {
+					continue
+				}
+				out = append(out, matchedCandidate{Tier: tLevel, Site: sInfo, Tor: it, WatchKeys: wks})
+				foundInSite = true
+			}
+			if foundInSite {
+				return // 该档位已确认有候选即早停，节省站点请求
+			}
+		}
+	}
+	probeGroup(tiers.Tier2IDs, Tier2)
+	probeGroup(tiers.Tier3IDs, Tier3)
+	return out
+}
+
+func (p *Plugin) verifyCandidatesWithPK(ctx context.Context, subID int64, profileName string, cands []matchedCandidate) []matchedCandidate {
+	if len(cands) == 0 {
+		return nil
+	}
+	var toEval []matchedCandidate
+	var toEvalReq []RuleTestCandidate
+	var passed []matchedCandidate
+
+	now := p.now().Unix()
+	p.pkMu.Lock()
+	for _, mc := range cands {
+		ck := fmt.Sprintf("%d|%s|%s|%s", subID, profileName, nonEmptyOr(mc.Tor.InfoHash, mc.Tor.Title), mc.Site.Domain)
+		if ent, ok := p.pkCache[ck]; ok && now < ent.expire {
+			if ent.passed {
+				passed = append(passed, mc)
+			}
+			continue
+		}
+		freePct := 0.0
+		if mc.Tor.DownloadVolumeFactor == 0 {
+			freePct = 100
+		} else if mc.Tor.DownloadVolumeFactor > 0 && mc.Tor.DownloadVolumeFactor < 1 {
+			freePct = (1 - mc.Tor.DownloadVolumeFactor) * 100
+		}
+		toEval = append(toEval, mc)
+		toEvalReq = append(toEvalReq, RuleTestCandidate{
+			Title:       mc.Tor.Title,
+			Subtitle:    mc.Tor.Description,
+			SizeBytes:   mc.Tor.Size,
+			Seeders:     mc.Tor.Seeders,
+			SiteName:    mc.Site.Name,
+			FreePercent: freePct,
+		})
+	}
+	p.pkMu.Unlock()
+
+	if len(toEvalReq) == 0 {
+		return passed
+	}
+	results, err := p.api.EvaluateRulePK(ctx, profileName, toEvalReq)
+	if err != nil {
+		// 规则验真接口临时异常时宁可保守不误触发倒计时
+		return passed
+	}
+	resByIdx := make(map[int]RuleTestResult, len(results))
+	for _, r := range results {
+		resByIdx[r.Index] = r
+	}
+	p.pkMu.Lock()
+	for i, mc := range toEval {
+		r, ok := resByIdx[i]
+		okPass := ok && r.Passed
+		ck := fmt.Sprintf("%d|%s|%s|%s", subID, profileName, nonEmptyOr(mc.Tor.InfoHash, mc.Tor.Title), mc.Site.Domain)
+		p.pkCache[ck] = pkCacheEntry{passed: okPass, expire: now + 6*3600}
+		if okPass {
+			passed = append(passed, mc)
+		}
+	}
+	p.pkMu.Unlock()
+	return passed
+}
+
+func recordWatchSighting(rec *RouteRecord, mc matchedCandidate, cfg Config, now time.Time) {
+	seenUnix := now.Unix()
+	if cfg.UseTorrentPubDate {
+		if pubUnix := parseTorrentPubDateUnix(mc.Tor.PubDate, now.Location()); pubUnix > 0 {
+			// 合理窗口：不晚于当前时间且距今不超过 7 天
+			if pubUnix <= seenUnix && seenUnix-pubUnix <= 7*24*3600 {
+				seenUnix = pubUnix
+			}
+		}
+	}
+	for _, wk := range mc.WatchKeys {
+		w := rec.Watches[wk]
+		if w == nil {
+			w = &EpisodeWatch{Key: wk}
+			if strings.HasPrefix(wk, "E") {
+				if ep, err := strconv.Atoi(strings.TrimPrefix(wk, "E")); err == nil {
+					w.Episode = ep
+				}
+			}
+			rec.Watches[wk] = w
+		}
+		switch mc.Tier {
+		case Tier2:
+			if w.Tier2FirstSeen == 0 || seenUnix < w.Tier2FirstSeen {
+				w.Tier2FirstSeen = seenUnix
+				w.Tier2Site = mc.Site.Name
+				w.Tier2Title = truncateStr(mc.Tor.Title, 80)
+			}
+		case Tier3:
+			if w.Tier3FirstSeen == 0 || seenUnix < w.Tier3FirstSeen {
+				w.Tier3FirstSeen = seenUnix
+				w.Tier3Site = mc.Site.Name
+				w.Tier3Title = truncateStr(mc.Tor.Title, 80)
+			}
+		}
+	}
+}
+
+func matchTorrentToSubscribe(sub *SubscribeRecord, meta *MediaMeta, tor TorrentResource) []string {
+	if sub == nil || tor.Seeders <= 0 || strings.TrimSpace(tor.Title) == "" {
+		return nil
+	}
+	subIMDB := strings.ToLower(strings.TrimSpace(sub.IMDBID))
+	if subIMDB == "" && meta != nil {
+		subIMDB = strings.ToLower(strings.TrimSpace(meta.IMDBID))
+	}
+	torIMDB := strings.ToLower(strings.TrimSpace(tor.IMDBID))
+
+	titleMatched := false
+	if subIMDB != "" && torIMDB != "" {
+		if subIMDB != torIMDB {
+			return nil
+		}
+		titleMatched = true
+	}
+
+	combined := strings.TrimSpace(tor.Title + " " + tor.Description)
+	if !titleMatched {
+		candidates := collectSubNames(sub, meta)
+		normCombined := normalizeMatchText(combined)
+		for _, cand := range candidates {
+			if matchTitleName(normCombined, combined, cand) {
+				titleMatched = true
+				break
+			}
+		}
+	}
+	if !titleMatched {
+		return nil
+	}
+
+	mt := normalizeMediaType(sub.Type)
+	if mt == "电影" {
+		if ySub, err := strconv.Atoi(extractYearStr(sub.Year)); err == nil && ySub > 1900 {
+			if m := reYear4.FindStringSubmatch(tor.Title); len(m) == 2 {
+				if yTor, err2 := strconv.Atoi(m[1]); err2 == nil && absInt(yTor-ySub) > 1 {
+					return nil
+				}
+			}
+		}
+		return []string{"movie"}
+	}
+
+	// 剧集：校验季号与缺集范围
+	targetSeason := 0
+	if sub.Season != nil {
+		targetSeason = *sub.Season
+	}
+	torSeason, torEps, isPack := parseTorrentSeasonEpisodes(tor.Title, tor.Description)
+	if targetSeason > 0 && torSeason > 0 && torSeason != targetSeason {
+		return nil
+	}
+
+	doneSet := make(map[int]bool, len(sub.CompletedEpisodes)+len(sub.InFlightEpisodes))
+	for _, ep := range sub.CompletedEpisodes {
+		doneSet[ep] = true
+	}
+	for _, ep := range sub.InFlightEpisodes {
+		doneSet[ep] = true
+	}
+
+	if len(torEps) > 0 {
+		var needed []string
+		seen := map[string]bool{}
+		for _, ep := range torEps {
+			if ep <= 0 || doneSet[ep] {
+				continue
+			}
+			if sub.StartEpisode > 0 && ep < sub.StartEpisode {
+				continue
+			}
+			k := fmt.Sprintf("E%02d", ep)
+			if !seen[k] {
+				seen[k] = true
+				needed = append(needed, k)
+			}
+		}
+		return needed
+	}
+
+	if isPack || (torSeason > 0 && (targetSeason == 0 || torSeason == targetSeason)) {
+		if sub.LackEpisode > 0 || len(sub.CompletedEpisodes) == 0 {
+			return []string{"season"}
+		}
+	}
+	return nil
+}
+
+func parseTorrentSeasonEpisodes(title, desc string) (season int, episodes []int, isPack bool) {
+	text := title + " " + desc
+	if m := reSeasonRangeEp.FindStringSubmatch(title); len(m) == 4 {
+		season, _ = strconv.Atoi(m[1])
+		s, _ := strconv.Atoi(m[2])
+		e, _ := strconv.Atoi(m[3])
+		if s > 0 && e >= s && e-s <= 200 {
+			for i := s; i <= e; i++ {
+				episodes = append(episodes, i)
+			}
+		}
+		return season, episodes, false
+	}
+	if m := reSeasonEp.FindStringSubmatch(title); len(m) == 3 {
+		season, _ = strconv.Atoi(m[1])
+		ep, _ := strconv.Atoi(m[2])
+		if ep > 0 {
+			episodes = []int{ep}
+		}
+		return season, episodes, false
+	}
+	if m := reSeasonOnly.FindStringSubmatch(title); len(m) == 2 {
+		season, _ = strconv.Atoi(m[1])
+	}
+	if m := reEpRange.FindStringSubmatch(text); len(m) == 3 {
+		s, _ := strconv.Atoi(m[1])
+		e, _ := strconv.Atoi(m[2])
+		if s > 0 && e >= s && e-s <= 200 {
+			for i := s; i <= e; i++ {
+				episodes = append(episodes, i)
+			}
+			return season, episodes, false
+		}
+	}
+	if m := reEpSingle.FindStringSubmatch(text); len(m) == 3 {
+		raw := nonEmptyOr(m[1], m[2])
+		if ep, err := strconv.Atoi(raw); err == nil && ep > 0 {
+			episodes = []int{ep}
+			return season, episodes, false
+		}
+	}
+	if reCompletePack.MatchString(text) {
+		isPack = true
+	}
+	return season, episodes, isPack
+}
+
+func passSubscribeLocalFilter(sub *SubscribeRecord, tor TorrentResource) bool {
+	if sub == nil {
+		return true
+	}
+	combined := strings.TrimSpace(tor.Title + " " + tor.Description + " " + strings.Join(tor.Labels, " "))
+	if inc := strings.TrimSpace(sub.Include); inc != "" {
+		if re, err := regexp.Compile("(?i)" + inc); err == nil && !re.MatchString(combined) {
+			return false
+		}
+	}
+	if exc := strings.TrimSpace(sub.Exclude); exc != "" {
+		if re, err := regexp.Compile("(?i)" + exc); err == nil && re.MatchString(combined) {
+			return false
+		}
+	}
+	if res := strings.TrimSpace(sub.Resolution); res != "" {
+		if re, err := regexp.Compile("(?i)" + res); err == nil && !re.MatchString(combined) {
+			return false
+		}
+	}
+	if qual := strings.TrimSpace(sub.Quality); qual != "" {
+		if re, err := regexp.Compile("(?i)" + qual); err == nil && !re.MatchString(combined) {
+			return false
+		}
+	}
+	if eff := strings.TrimSpace(sub.Effect); eff != "" {
+		if re, err := regexp.Compile("(?i)" + eff); err == nil && !re.MatchString(combined) {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldRelaxOldMinSeeders(dec *DecisionSummary, appliedAtUnix int64, minRounds int) bool {
+	if dec == nil || minRounds <= 0 || len(dec.Rounds) == 0 {
+		return false
+	}
+	// 按时间从新到旧排序
+	rounds := append([]DecisionRound(nil), dec.Rounds...)
+	sort.Slice(rounds, func(i, j int) bool {
+		return rounds[i].Timestamp > rounds[j].Timestamp
+	})
+
+	consec := 0
+	for _, r := range rounds {
+		ts := parseFlexTimestampUnix(r.Timestamp)
+		if appliedAtUnix > 0 && ts > 0 && ts < appliedAtUnix {
+			break
+		}
+		if r.SelectedCount > 0 {
+			return false
+		}
+		hitMinSeeders := false
+		hasPassedL1 := false
+		for _, c := range r.Candidates {
+			if c.Outcome != "rejected_l1" && c.Outcome != "rejected_variant" && c.Outcome != "rejected_blacklisted" {
+				hasPassedL1 = true
+			}
+			if isMinSeedersReject(c) {
+				hitMinSeeders = true
+			}
+		}
+		if hitMinSeeders && !hasPassedL1 {
+			consec++
+			if consec >= minRounds {
+				return true
+			}
+		} else if r.TotalFound > 0 {
+			return false
+		}
+	}
+	return false
+}
+
+func isMinSeedersReject(c DecisionCandidate) bool {
+	if strings.Contains(c.Reason, "最低做种数") || strings.Contains(strings.ToLower(c.Reason), "min_seeders") {
+		return true
+	}
+	for _, tr := range c.Traces {
+		if !tr.Passed && (tr.RuleID == "l1_min_seeders" || strings.Contains(tr.Label, "最低做种数") || strings.Contains(tr.Reason, "做种数")) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldColdProbe(sub *SubscribeRecord, meta *MediaMeta, rec *RouteRecord, cfg Config, now time.Time) bool {
+	if rec.LastColdProbeAt > 0 && now.Unix()-rec.LastColdProbeAt < int64(cfg.ColdProbeCooldownHours)*3600 {
+		return false
+	}
+	today := now.Format("2006-01-02")
+	if normalizeMediaType(sub.Type) == "电影" {
+		if meta != nil && meta.ReleaseDate != "" && meta.ReleaseDate > today {
+			return false // 尚未上映不探测
+		}
+		return true
+	}
+	if meta != nil && meta.FirstAirDate != "" && meta.FirstAirDate > today {
+		return false // 尚未开播不探测
+	}
+	return true
+}
+
+func resolvePrimaryProfileName(sub *SubscribeRecord, globalGroups []string, profiles []FilterProfileSummary) string {
+	byName := make(map[string]FilterProfileSummary, len(profiles))
+	for _, p := range profiles {
+		if p.Enabled {
+			byName[p.Name] = p
+		}
+	}
+	pool := sub.FilterGroups
+	if len(pool) == 0 {
+		pool = globalGroups
+	}
+	mt := normalizeMediaType(sub.Type)
+	cat := strings.TrimSpace(sub.MediaCategory)
+
+	// 1. 精确匹配二级分类
+	if cat != "" {
+		for _, name := range pool {
+			p, ok := byName[name]
+			if !ok || p.IsPreFilter {
+				continue
+			}
+			if p.MediaType != "" && normalizeMediaType(p.MediaType) != mt {
+				continue
+			}
+			for _, pc := range webui.SplitCSV(p.Category) {
+				if strings.EqualFold(pc, cat) {
+					return p.Name
+				}
+			}
+			if strings.EqualFold(p.Name, cat) {
+				return p.Name
+			}
+		}
+	}
+	// 2. 匹配同媒体类型规则组
+	for _, name := range pool {
+		p, ok := byName[name]
+		if !ok || p.IsPreFilter {
+			continue
+		}
+		if p.MediaType == "" || normalizeMediaType(p.MediaType) == mt {
+			return p.Name
+		}
+	}
+	return "default"
+}
+
+func isEligibleSubscribe(sub *SubscribeRecord, cfg Config, excludeIDs map[string]bool, excludeKWs []string) bool {
+	st := strings.ToUpper(strings.TrimSpace(sub.State))
+	if st != "N" && st != "R" {
+		return false
+	}
+	if (sub.BestVersion || sub.BestVersionFull) && !cfg.ManageBestVersion {
+		return false
+	}
+	if excludeIDs[strconv.FormatInt(sub.ID, 10)] {
+		return false
+	}
+	for _, kw := range excludeKWs {
+		if kw == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(sub.Name), strings.ToLower(kw)) ||
+			strings.Contains(strings.ToLower(sub.UserNote), strings.ToLower(kw)) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasEnabledPreFilterProfile(profiles []FilterProfileSummary, name string) bool {
+	target := strings.TrimSpace(name)
+	if target == "" {
+		return false
+	}
+	for _, p := range profiles {
+		if p.Enabled && p.IsPreFilter && strings.EqualFold(strings.TrimSpace(p.Name), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferCurrentTier(subSites []int64, tiers *TierResolution) TierLevel {
+	if len(subSites) == 0 {
+		return Tier3
+	}
+	if sameInt64Set(subSites, tiers.Tier1IDs) {
+		return Tier1
+	}
+	if sameInt64Set(subSites, tiers.Tier2Set) {
+		return Tier2
+	}
+	return Tier3
+}
+
+func describeTransition(sub *SubscribeRecord, rec *RouteRecord, targetTier TierLevel, targetSites []int64, targetGroups []string, tiers *TierResolution) string {
+	var parts []string
+	if !sameInt64Set(sub.Sites, targetSites) {
+		parts = append(parts, fmt.Sprintf("站点 %s → %s", formatSitesBrief(sub.Sites, tiers), formatSitesBrief(targetSites, tiers)))
+	}
+	if !sameStringSlice(sub.FilterGroups, targetGroups) {
+		parts = append(parts, fmt.Sprintf("规则组 → %s", formatGroupsBrief(targetGroups)))
+	}
+	if len(parts) == 0 {
+		return targetTier.Label()
+	}
+	return strings.Join(parts, "；")
+}
+
+// ==================== 字符串与时间工具 ====================
+
+func collectSubNames(sub *SubscribeRecord, meta *MediaMeta) []string {
+	var list []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			list = append(list, s)
+		}
+	}
+	add(sub.Name)
+	add(sub.Keyword)
+	if meta != nil {
+		add(meta.Title)
+		add(meta.OriginalTitle)
+		for _, a := range meta.Aliases {
+			add(a)
+		}
+	}
+	return dedupeStrings(list)
+}
+
+func matchTitleName(normCombined, rawCombined, candidate string) bool {
+	c := strings.TrimSpace(candidate)
+	if c == "" {
+		return false
+	}
+	if hasCJK(c) {
+		if len([]rune(c)) < 2 {
+			return false
+		}
+		if strings.Contains(strings.ToLower(rawCombined), strings.ToLower(c)) {
+			return true
+		}
+		nc := normalizeMatchText(c)
+		return len([]rune(nc)) >= 2 && strings.Contains(normCombined, nc)
+	}
+	nc := normalizeMatchText(c)
+	if len(nc) < 3 {
+		return false
+	}
+	// ASCII 标题按词边界匹配，避免 "Dark" 误撞 "Darkness"
+	padded := " " + normCombined + " "
+	return strings.Contains(padded, " "+nc+" ")
+}
+
+func normalizeMatchText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = reNormStrip.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeMediaType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "movie", "电影":
+		return "电影"
+	case "tv", "电视剧", "剧集":
+		return "电视剧"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func extractYearStr(raw string) string {
+	if m := reYear4.FindStringSubmatch(raw); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func parseFlexDate(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 10 {
+		if t, err := time.Parse("2006-01-02", s[:10]); err == nil {
+			return t, true
+		}
+	}
+	if len(s) == 4 {
+		if t, err := time.Parse("2006", s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func parseFlexTimestampUnix(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t.Unix()
+		}
+	}
+	return 0
+}
+
+func parseSubscribeCreatedUnix(raw string) int64 {
+	return parseFlexTimestampUnix(raw)
+}
+
+func parseTorrentPubDateUnix(raw string, loc *time.Location) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, layout := range []string{time.RFC3339, time.RFC1123Z, time.RFC1123, "2006-01-02 15:04:05", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t.Unix()
+		}
+	}
+	return 0
+}
+
+func metaCacheKey(sub *SubscribeRecord) string {
+	sn := 0
+	if sub.Season != nil {
+		sn = *sub.Season
+	}
+	return fmt.Sprintf("%s:%d:%s:%d", normalizeMediaType(sub.Type), sub.TMDBID, strings.TrimSpace(sub.DoubanID), sn)
+}
+
+func watchLabel(w *EpisodeWatch) string {
+	if w.Key == "movie" {
+		return "电影"
+	}
+	if w.Key == "season" {
+		return "整季"
+	}
+	return w.Key
+}
+
+func formatRemaining(sec int64) string {
+	if sec <= 0 {
+		return "即将升级"
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm", h, m)
+	}
+	if m < 1 {
+		return "<1m"
+	}
+	return fmt.Sprintf("%dm", m)
+}
+
+func formatSitesBrief(ids []int64, tiers *TierResolution) string {
+	if len(ids) == 0 {
+		return "全站"
+	}
+	names := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if tiers != nil {
+			if s, ok := tiers.ByID[id]; ok && s.Name != "" {
+				names = append(names, s.Name)
+				continue
+			}
+		}
+		names = append(names, "#"+strconv.FormatInt(id, 10))
+	}
+	return strings.Join(names, "/")
+}
+
+func formatGroupsBrief(groups []string) string {
+	if len(groups) == 0 {
+		return "默认全局"
+	}
+	if len(groups) > 3 {
+		return fmt.Sprintf("%s等%d组", groups[len(groups)-1], len(groups))
+	}
+	return strings.Join(groups, ",")
+}
+
+func formatSubTitle(sub *SubscribeRecord) string {
+	if sub == nil {
+		return ""
+	}
+	if normalizeMediaType(sub.Type) == "电视剧" && sub.Season != nil && *sub.Season > 0 {
+		return fmt.Sprintf("%s S%02d", sub.Name, *sub.Season)
+	}
+	if sub.Year != "" {
+		return fmt.Sprintf("%s (%s)", sub.Name, sub.Year)
+	}
+	return sub.Name
+}
+
+func modeTag(dryRun bool) string {
+	if dryRun {
+		return "观察"
+	}
+	return "正式"
+}
+
+func sameInt64Set(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ma := make(map[int64]int, len(a))
+	for _, v := range a {
+		ma[v]++
+	}
+	for _, v := range b {
+		if ma[v] <= 0 {
+			return false
+		}
+		ma[v]--
+	}
+	return true
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func appendUniqueString(list []string, item string) []string {
+	out := append([]string(nil), list...)
+	for _, s := range out {
+		if s == item {
+			return out
+		}
+	}
+	return append(out, item)
+}
+
+func containsString(list []string, item string) bool {
+	for _, s := range list {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out
+}
+
+func toLowerSet(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, it := range items {
+		if s := strings.ToLower(strings.TrimSpace(it)); s != "" {
+			out[s] = true
+		}
+	}
+	return out
+}
+
+func nonEmptyOr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}
+
+func truncateStr(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+func minPositiveInt64(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

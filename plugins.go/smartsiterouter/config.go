@@ -1,0 +1,260 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+	"github.com/ShowMak3r19/MoviePilot-Plugins/plugins.go/internal/webui"
+)
+
+// Config 定义智能梯队选站插件的持久化配置项。
+type Config struct {
+	Enabled         bool `json:"enabled"`
+	DryRun          bool `json:"dry_run"`
+	Notify          bool `json:"notify"`
+	NotifyInDryRun  bool `json:"notify_in_dry_run"`
+
+	Tier1Sites string `json:"tier1_sites"`
+	Tier2Sites string `json:"tier2_sites"`
+
+	Tier1WaitHours       float64 `json:"tier1_wait_hours"`
+	Tier2WaitHours       float64 `json:"tier2_wait_hours"`
+	StrictTwoStage       bool    `json:"strict_two_stage"`
+	UseTorrentPubDate    bool    `json:"use_torrent_pubdate"`
+	MinTier1GraceMinutes int     `json:"min_tier1_grace_minutes"`
+
+	OldTVDays              int    `json:"old_tv_days"`
+	OldMovieDays           int    `json:"old_movie_days"`
+	ManageBestVersion      bool   `json:"manage_best_version"`
+	OldMinSeedersProfile   string `json:"old_min_seeders_profile"`
+	OldEmptyRoundsFallback int    `json:"old_empty_rounds_fallback"`
+
+	ScanIntervalMinutes    int  `json:"scan_interval_minutes"`
+	NewSubWatchInterval    int  `json:"new_sub_watch_interval"`
+	ColdProbeMaxPerRun     int  `json:"cold_probe_max_per_run"`
+	ColdProbeCooldownHours int  `json:"cold_probe_cooldown_hours"`
+	TriggerSearchOnUpgrade bool `json:"trigger_search_on_upgrade"`
+
+	ExcludeSubIDs   string `json:"exclude_sub_ids"`
+	ExcludeKeywords string `json:"exclude_keywords"`
+
+	MPAPIURL      string `json:"mp_api_url"`
+	MPAPIToken    string `json:"mp_api_token"`
+	TMDBAPIDomain string `json:"tmdb_api_domain"`
+	TMDBAPIKey    string `json:"tmdb_api_key"`
+}
+
+// DefaultConfig 返回默认配置（贴合观众 Tier1 → 憨憨/彩虹岛/天空 Tier2 → 全站 Tier3、4h/6h 两段、观察模式起跑）。
+func DefaultConfig() Config {
+	return Config{
+		Enabled:                false,
+		DryRun:                 true,
+		Notify:                 true,
+		NotifyInDryRun:         false,
+		Tier1Sites:             "audiences.me",
+		Tier2Sites:             "hhanclub.net,hhanclub.top,ptchdbits.co,hdsky.me",
+		Tier1WaitHours:         4,
+		Tier2WaitHours:         6,
+		StrictTwoStage:         true,
+		UseTorrentPubDate:      true,
+		MinTier1GraceMinutes:   defaultGraceMins,
+		OldTVDays:              90,
+		OldMovieDays:           180,
+		ManageBestVersion:      false,
+		OldMinSeedersProfile:   "老资源最低做种",
+		OldEmptyRoundsFallback: 2,
+		ScanIntervalMinutes:    20,
+		NewSubWatchInterval:    10,
+		ColdProbeMaxPerRun:     5,
+		ColdProbeCooldownHours: 3,
+		TriggerSearchOnUpgrade: true,
+		MPAPIURL:               defaultMPAPIURL,
+	}
+}
+
+func ParseConfig(base Config, raw map[string]any) Config {
+	cfg := base
+	if len(raw) == 0 {
+		return cfg
+	}
+	if _, ok := raw["enabled"]; ok {
+		cfg.Enabled = webui.AsBool(raw, "enabled", cfg.Enabled)
+	}
+	if _, ok := raw["dry_run"]; ok {
+		cfg.DryRun = webui.AsBool(raw, "dry_run", cfg.DryRun)
+	}
+	if _, ok := raw["notify"]; ok {
+		cfg.Notify = webui.AsBool(raw, "notify", cfg.Notify)
+	}
+	if _, ok := raw["notify_in_dry_run"]; ok {
+		cfg.NotifyInDryRun = webui.AsBool(raw, "notify_in_dry_run", cfg.NotifyInDryRun)
+	}
+	if _, ok := raw["tier1_sites"]; ok {
+		cfg.Tier1Sites = strings.TrimSpace(webui.AsString(raw, "tier1_sites", cfg.Tier1Sites))
+	}
+	if _, ok := raw["tier2_sites"]; ok {
+		cfg.Tier2Sites = strings.TrimSpace(webui.AsString(raw, "tier2_sites", cfg.Tier2Sites))
+	}
+	if _, ok := raw["tier1_wait_hours"]; ok {
+		v := webui.AsFloat(raw, "tier1_wait_hours", cfg.Tier1WaitHours)
+		if v >= 0 && v <= 168 {
+			cfg.Tier1WaitHours = v
+		}
+	}
+	if _, ok := raw["tier2_wait_hours"]; ok {
+		v := webui.AsFloat(raw, "tier2_wait_hours", cfg.Tier2WaitHours)
+		if v >= 0 && v <= 168 {
+			cfg.Tier2WaitHours = v
+		}
+	}
+	if _, ok := raw["strict_two_stage"]; ok {
+		cfg.StrictTwoStage = webui.AsBool(raw, "strict_two_stage", cfg.StrictTwoStage)
+	}
+	if _, ok := raw["use_torrent_pubdate"]; ok {
+		cfg.UseTorrentPubDate = webui.AsBool(raw, "use_torrent_pubdate", cfg.UseTorrentPubDate)
+	}
+	if _, ok := raw["min_tier1_grace_minutes"]; ok {
+		v := webui.AsInt(raw, "min_tier1_grace_minutes", cfg.MinTier1GraceMinutes)
+		if v >= 0 && v <= 180 {
+			cfg.MinTier1GraceMinutes = v
+		}
+	}
+	if _, ok := raw["old_tv_days"]; ok {
+		v := webui.AsInt(raw, "old_tv_days", cfg.OldTVDays)
+		if v >= 7 && v <= 3650 {
+			cfg.OldTVDays = v
+		}
+	}
+	if _, ok := raw["old_movie_days"]; ok {
+		v := webui.AsInt(raw, "old_movie_days", cfg.OldMovieDays)
+		if v >= 14 && v <= 3650 {
+			cfg.OldMovieDays = v
+		}
+	}
+	if _, ok := raw["manage_best_version"]; ok {
+		cfg.ManageBestVersion = webui.AsBool(raw, "manage_best_version", cfg.ManageBestVersion)
+	}
+	if _, ok := raw["old_min_seeders_profile"]; ok {
+		cfg.OldMinSeedersProfile = strings.TrimSpace(webui.AsString(raw, "old_min_seeders_profile", cfg.OldMinSeedersProfile))
+	}
+	if _, ok := raw["old_empty_rounds_fallback"]; ok {
+		v := webui.AsInt(raw, "old_empty_rounds_fallback", cfg.OldEmptyRoundsFallback)
+		if v >= 0 && v <= 20 {
+			cfg.OldEmptyRoundsFallback = v
+		}
+	}
+	if _, ok := raw["scan_interval_minutes"]; ok {
+		v := webui.AsInt(raw, "scan_interval_minutes", cfg.ScanIntervalMinutes)
+		if v >= 10 && v <= 120 {
+			cfg.ScanIntervalMinutes = v
+		}
+	}
+	if _, ok := raw["new_sub_watch_interval"]; ok {
+		v := webui.AsInt(raw, "new_sub_watch_interval", cfg.NewSubWatchInterval)
+		if v == 0 {
+			cfg.NewSubWatchInterval = 0
+		} else if v < minWatchSec {
+			cfg.NewSubWatchInterval = minWatchSec
+		} else if v > maxWatchSec {
+			cfg.NewSubWatchInterval = maxWatchSec
+		} else {
+			cfg.NewSubWatchInterval = v
+		}
+	}
+	if _, ok := raw["cold_probe_max_per_run"]; ok {
+		v := webui.AsInt(raw, "cold_probe_max_per_run", cfg.ColdProbeMaxPerRun)
+		if v >= 0 && v <= 30 {
+			cfg.ColdProbeMaxPerRun = v
+		}
+	}
+	if _, ok := raw["cold_probe_cooldown_hours"]; ok {
+		v := webui.AsInt(raw, "cold_probe_cooldown_hours", cfg.ColdProbeCooldownHours)
+		if v >= 1 && v <= 72 {
+			cfg.ColdProbeCooldownHours = v
+		}
+	}
+	if _, ok := raw["trigger_search_on_upgrade"]; ok {
+		cfg.TriggerSearchOnUpgrade = webui.AsBool(raw, "trigger_search_on_upgrade", cfg.TriggerSearchOnUpgrade)
+	}
+	if _, ok := raw["exclude_sub_ids"]; ok {
+		cfg.ExcludeSubIDs = strings.TrimSpace(webui.AsString(raw, "exclude_sub_ids", cfg.ExcludeSubIDs))
+	}
+	if _, ok := raw["exclude_keywords"]; ok {
+		cfg.ExcludeKeywords = strings.TrimSpace(webui.AsString(raw, "exclude_keywords", cfg.ExcludeKeywords))
+	}
+	if _, ok := raw["mp_api_url"]; ok {
+		if s := strings.TrimSpace(webui.AsString(raw, "mp_api_url", cfg.MPAPIURL)); s != "" {
+			cfg.MPAPIURL = s
+		}
+	}
+	if _, ok := raw["mp_api_token"]; ok {
+		cfg.MPAPIToken = strings.TrimSpace(webui.AsString(raw, "mp_api_token", cfg.MPAPIToken))
+	}
+	if _, ok := raw["tmdb_api_domain"]; ok {
+		cfg.TMDBAPIDomain = strings.TrimSpace(webui.AsString(raw, "tmdb_api_domain", cfg.TMDBAPIDomain))
+	}
+	if _, ok := raw["tmdb_api_key"]; ok {
+		cfg.TMDBAPIKey = strings.TrimSpace(webui.AsString(raw, "tmdb_api_key", cfg.TMDBAPIKey))
+	}
+	return cfg
+}
+
+func (c Config) ToMap() map[string]any {
+	return map[string]any{
+		"enabled":                   c.Enabled,
+		"dry_run":                   c.DryRun,
+		"notify":                    c.Notify,
+		"notify_in_dry_run":         c.NotifyInDryRun,
+		"tier1_sites":               c.Tier1Sites,
+		"tier2_sites":               c.Tier2Sites,
+		"tier1_wait_hours":          c.Tier1WaitHours,
+		"tier2_wait_hours":          c.Tier2WaitHours,
+		"strict_two_stage":          c.StrictTwoStage,
+		"use_torrent_pubdate":       c.UseTorrentPubDate,
+		"min_tier1_grace_minutes":   c.MinTier1GraceMinutes,
+		"old_tv_days":               c.OldTVDays,
+		"old_movie_days":            c.OldMovieDays,
+		"manage_best_version":       c.ManageBestVersion,
+		"old_min_seeders_profile":   c.OldMinSeedersProfile,
+		"old_empty_rounds_fallback": c.OldEmptyRoundsFallback,
+		"scan_interval_minutes":     c.ScanIntervalMinutes,
+		"new_sub_watch_interval":    c.NewSubWatchInterval,
+		"cold_probe_max_per_run":    c.ColdProbeMaxPerRun,
+		"cold_probe_cooldown_hours": c.ColdProbeCooldownHours,
+		"trigger_search_on_upgrade": c.TriggerSearchOnUpgrade,
+		"exclude_sub_ids":           c.ExcludeSubIDs,
+		"exclude_keywords":          c.ExcludeKeywords,
+		"mp_api_url":                c.MPAPIURL,
+		"mp_api_token":              c.MPAPIToken,
+		"tmdb_api_domain":           c.TMDBAPIDomain,
+		"tmdb_api_key":              c.TMDBAPIKey,
+	}
+}
+
+func (c Config) BuildCronJobs() []pluginsdk.CronJobSpec {
+	if !c.Enabled {
+		return nil
+	}
+	interval := c.ScanIntervalMinutes
+	if interval < 10 {
+		interval = 20
+	}
+	expr := fmt.Sprintf("*/%d * * * *", interval)
+	if interval >= 60 {
+		hours := interval / 60
+		if hours < 1 {
+			hours = 1
+		}
+		expr = fmt.Sprintf("0 */%d * * *", hours)
+	}
+	return []pluginsdk.CronJobSpec{
+		{
+			ID:          pluginID + "_tick",
+			Name:        "梯队流探测与状态推进",
+			Expr:        expr,
+			Action:      "/tick",
+			Description: "定时扫描非观众站最新流、L1 规则验真、推进三档倒计时与管理老资源做种门槛",
+		},
+	}
+}

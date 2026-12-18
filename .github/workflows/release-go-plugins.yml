@@ -38,7 +38,7 @@ jobs:
           OUT_DIR="${{ github.workspace }}/dist-go-plugins"
           mkdir -p "$OUT_DIR"
           BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
-          PLUGINS="sadiscoversub doubansync mediaservermsgai subscribeassistantmod ffprobenamingsupplement imdbsource autosignin groupchatzone hanhanrescueseeding iyuuautoseed torrenttransfer removelink siterefresh"
+          PLUGINS="sadiscoversub doubansync mediaservermsgai subscribeassistantenhanced smartsiterouter ffprobenamingsupplement imdbsource autosignin groupchatzone hanhanrescueseeding iyuuautoseed torrenttransfer removelink siterefresh"
           cd plugins.go
           for p in $PLUGINS; do
             CGO_ENABLED=0 go build -trimpath -o "$p/$p" "./$p"
