@@ -1004,3 +1004,36 @@ func TestTier1OnlyOrigSitesFallsBackToCategoryRulePool(t *testing.T) {
 		t.Fatalf("anime with [9] orig sites should recover catRule pool [9,8] after 2h, got %v", mock.subs[1636].Sites)
 	}
 }
+
+func TestChasingPKVerificationNotBlockedByOldMinSeedersPreFilter(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	// 模拟 MP-Go ruletest/pk 全局串联「老资源最低做种」(seeders<5 则拒绝)
+	mock.pkEval = func(profileName string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i, c := range cands {
+			if c.Seeders < 5 {
+				out[i] = RuleTestResult{Index: i, Passed: false, RejectReason: "[老资源最低做种] 当前做种数低于门槛 5"}
+			} else {
+				out[i] = RuleTestResult{Index: i, Passed: true, TierName: "Tier 1"}
+			}
+		}
+		return out
+	}
+	mock.subs[1700] = &SubscribeRecord{
+		ID: 1700, Name: "刚发新剧", Type: "电视剧", Season: intPtr(1), TotalEpisode: 12, LackEpisode: 10,
+		State: "R", MediaCategory: "日韩剧", CompletedEpisodes: []int{1, 2},
+	}
+	mock.metas[1700] = &MediaMeta{Type: "电视剧", Title: "刚发新剧", Status: "Returning Series"}
+	// 刚出种只有 1 个做种的新集
+	mock.feeds[12] = []TorrentResource{{SiteID: 12, Title: "刚发新剧 S01E03 2160p WEB-DL 中字", Seeders: 1}}
+
+	p := newTestPlugin(mock, t0, false)
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	rec, _ := p.store.GetRoute(context.Background(), 1700)
+	if _, ok := rec.Watches["E03"]; !ok {
+		t.Fatalf("brand-new 1-seeder chasing torrent must pass PK verification and start E03 watch, got %+v", rec.Watches)
+	}
+}

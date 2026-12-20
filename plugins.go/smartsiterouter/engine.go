@@ -544,7 +544,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 			// C. 调用 MP-Go 原生 ruletest/pk 过 L1 规则验真
 			if len(matched) > 0 {
 				profName := resolvePrimaryProfileName(s, globalGroups, profiles)
-				passed := p.verifyCandidatesWithPK(ctx, s.ID, profName, matched)
+				passed := p.verifyCandidatesWithPK(ctx, s.ID, profName, matched, minSeedersProfileReady)
 				stats.VerifiedMatches += len(passed)
 				for _, mc := range passed {
 					recordWatchSighting(rec, mc, cfg, now)
@@ -1004,7 +1004,7 @@ func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *M
 	return out
 }
 
-func (p *Plugin) verifyCandidatesWithPK(ctx context.Context, subID int64, profileName string, cands []matchedCandidate) []matchedCandidate {
+func (p *Plugin) verifyCandidatesWithPK(ctx context.Context, subID int64, profileName string, cands []matchedCandidate, bypassPreFilterMinSeeders bool) []matchedCandidate {
 	if len(cands) == 0 {
 		return nil
 	}
@@ -1028,12 +1028,18 @@ func (p *Plugin) verifyCandidatesWithPK(ctx context.Context, subID int64, profil
 		} else if mc.Tor.DownloadVolumeFactor > 0 && mc.Tor.DownloadVolumeFactor < 1 {
 			freePct = (1 - mc.Tor.DownloadVolumeFactor) * 100
 		}
+		// MP-Go /ruletest/pk 会全局串联所有启用的 is_pre_filter 组（含「老资源最低做种」），
+		// 而追新订阅实际运行时并不会挂该前置组；因此对已确认 seeders>0 的追新候选做 PK 验真时抬升做种数，避免刚发新种（1-4做种）被误拒。
+		evalSeeders := mc.Tor.Seeders
+		if bypassPreFilterMinSeeders && evalSeeders > 0 && evalSeeders < 100 {
+			evalSeeders = 100
+		}
 		toEval = append(toEval, mc)
 		toEvalReq = append(toEvalReq, RuleTestCandidate{
 			Title:       mc.Tor.Title,
 			Subtitle:    mc.Tor.Description,
 			SizeBytes:   mc.Tor.Size,
-			Seeders:     mc.Tor.Seeders,
+			Seeders:     evalSeeders,
 			SiteName:    mc.Site.Name,
 			FreePercent: freePct,
 		})

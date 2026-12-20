@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-20T06:07:28Z",
+  "updated_at": "2026-12-20T06:11:13Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -381,7 +381,7 @@
     {
       "id": "SmartSiteRouter",
       "name": "智能梯队选站",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "api_version": 1,
       "runtime": "binary",
       "description": "面向追新吃 115 秒传与老资源防死种的三档梯队动态选站管家：全部追新从 Tier 1（观众）起跑，低频扫描非观众站最新流并同步合并二级分类规则与原生规则引擎 L1 验真，仅当他站出现合规可用资源后启动倒计时（Tier 1 2h → Tier 2 4h → 全站，且尊重原显式站点池上限），单集入库后自动收回 Tier 1；老剧/已完结/老电影自动全站并叠加最低做种数前置规则组，连续无源自动卸下兜底。",
@@ -404,14 +404,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.19/SmartSiteRouter-1.0.4-linux-amd64.tar.gz",
-          "sha256": "dd5654bacad9a50a6b89059363606d8a9835af827206aa7f4a00b6ac84509d55",
-          "size": 3564419
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.20/SmartSiteRouter-1.0.5-linux-amd64.tar.gz",
+          "sha256": "ec58e7f3cd64157903208ab72195dd485c187810db5b1ff1510b04344aa3c9e5",
+          "size": 3564635
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.19/SmartSiteRouter-1.0.4-linux-arm64.tar.gz",
-          "sha256": "3c908c2f0dd6e9bb0a5f8836ab2054d9644f09e2f112dd6bb3088916da99a590",
-          "size": 3212455
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.20/SmartSiteRouter-1.0.5-linux-arm64.tar.gz",
+          "sha256": "f9c7e6a966d8ab00065be31dd6a1d4f7afc3b26ac958044674ab6d0e475b961f",
+          "size": 3212671
         }
       }
     },
