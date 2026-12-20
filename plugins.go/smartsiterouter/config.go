@@ -33,6 +33,7 @@ type Config struct {
 	OldEmptyRoundsFallback int    `json:"old_empty_rounds_fallback"`
 
 	ScanIntervalMinutes    int  `json:"scan_interval_minutes"`
+	UnhealthyFailThreshold int  `json:"unhealthy_fail_threshold"`
 	NewSubWatchInterval    int  `json:"new_sub_watch_interval"`
 	ColdProbeMaxPerRun     int  `json:"cold_probe_max_per_run"`
 	ColdProbeCooldownHours int  `json:"cold_probe_cooldown_hours"`
@@ -69,6 +70,7 @@ func DefaultConfig() Config {
 		OldMinSeedersProfile:   "老资源最低做种",
 		OldEmptyRoundsFallback: 2,
 		ScanIntervalMinutes:    20,
+		UnhealthyFailThreshold: 2,
 		NewSubWatchInterval:    10,
 		ColdProbeMaxPerRun:     3,
 		ColdProbeCooldownHours: 24,
@@ -163,6 +165,12 @@ func ParseConfig(base Config, raw map[string]any) Config {
 			cfg.ScanIntervalMinutes = v
 		}
 	}
+	if _, ok := raw["unhealthy_fail_threshold"]; ok {
+		v := webui.AsInt(raw, "unhealthy_fail_threshold", cfg.UnhealthyFailThreshold)
+		if v >= 0 && v <= 20 {
+			cfg.UnhealthyFailThreshold = v
+		}
+	}
 	if _, ok := raw["new_sub_watch_interval"]; ok {
 		v := webui.AsInt(raw, "new_sub_watch_interval", cfg.NewSubWatchInterval)
 		if v == 0 {
@@ -234,6 +242,7 @@ func (c Config) ToMap() map[string]any {
 		"old_min_seeders_profile":   c.OldMinSeedersProfile,
 		"old_empty_rounds_fallback": c.OldEmptyRoundsFallback,
 		"scan_interval_minutes":     c.ScanIntervalMinutes,
+		"unhealthy_fail_threshold":  c.UnhealthyFailThreshold,
 		"new_sub_watch_interval":    c.NewSubWatchInterval,
 		"cold_probe_max_per_run":    c.ColdProbeMaxPerRun,
 		"cold_probe_cooldown_hours": c.ColdProbeCooldownHours,

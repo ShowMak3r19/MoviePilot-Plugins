@@ -18,16 +18,17 @@ import (
 
 // TickStats 汇总单次巡检结果。
 type TickStats struct {
-	TotalSubs       int
-	ManagedSubs     int
-	ChasingSubs     int
-	OldSubs         int
-	FeedTorrents    int
-	ColdProbes      int
-	VerifiedMatches int
-	ChangesApplied  int
-	ChangesPlanned  int
-	Errors          []string
+	TotalSubs             int
+	ManagedSubs           int
+	ChasingSubs           int
+	OldSubs               int
+	FeedTorrents          int
+	ColdProbes            int
+	VerifiedMatches       int
+	ChangesApplied        int
+	ChangesPlanned        int
+	SkippedUnhealthySites []string
+	Errors                []string
 }
 
 var (
@@ -385,11 +386,40 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 	var feedPool []taggedTorrent
 	unhealthySites := map[int64]bool{}
 	if scanFeeds && len(chasingSubs) > 0 {
+		// 先查询 MP 实时站点健康/熔断快照，对已熔断或濒临熔断站点主动退让，避免补刀推爆熔断及穿透 /site/resource RSS 兜底
+		statByDomain := map[string]SiteStatistic{}
+		if siteStats, serr := p.api.GetSiteStatistics(ctx); serr == nil {
+			for _, st := range siteStats {
+				if key := normalizeSiteDomainKey(st.Domain); key != "" {
+					statByDomain[key] = st
+				}
+			}
+		}
+
 		nonT1 := append(append([]int64(nil), tiers.Tier2IDs...), tiers.Tier3IDs...)
+		scanTargets := make([]int64, 0, len(nonT1))
+		for _, sid := range nonT1 {
+			sInfo := tiers.ByID[sid]
+			if st, ok := statByDomain[normalizeSiteDomainKey(sInfo.Domain)]; ok {
+				if st.CircuitOpen {
+					unhealthySites[sid] = true
+					stats.SkippedUnhealthySites = append(stats.SkippedUnhealthySites, fmt.Sprintf("%s(熔断)", nonEmptyOr(sInfo.Name, sInfo.Domain)))
+					continue
+				}
+				if cfg.UnhealthyFailThreshold > 0 && st.ConsecutiveFails >= cfg.UnhealthyFailThreshold {
+					unhealthySites[sid] = true
+					stats.SkippedUnhealthySites = append(stats.SkippedUnhealthySites, fmt.Sprintf("%s(连败%d次)", nonEmptyOr(sInfo.Name, sInfo.Domain), st.ConsecutiveFails))
+					continue
+				}
+			}
+			scanTargets = append(scanTargets, sid)
+		}
+		sort.Strings(stats.SkippedUnhealthySites)
+
 		var feedMu sync.Mutex
 		sem := make(chan struct{}, 3)
 		var wg sync.WaitGroup
-		for _, sid := range nonT1 {
+		for _, sid := range scanTargets {
 			wg.Add(1)
 			go func(siteID int64) {
 				defer wg.Done()
@@ -699,12 +729,29 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 	summary := fmt.Sprintf("纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，正式变更 %d / 观察拟议 %d",
 		stats.ManagedSubs, stats.ChasingSubs, stats.OldSubs, stats.FeedTorrents, stats.VerifiedMatches, stats.ChangesApplied, stats.ChangesPlanned)
+	if len(stats.SkippedUnhealthySites) > 0 {
+		summary += fmt.Sprintf("，健康退让 %d 站[%s]", len(stats.SkippedUnhealthySites), strings.Join(stats.SkippedUnhealthySites, ","))
+	}
 	p.mu.Lock()
 	p.lastRun = now.Format("2006-01-02 15:04:05")
 	p.lastSummary = summary
 	p.mu.Unlock()
 
 	return stats, nil
+}
+
+func normalizeSiteDomainKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, ':'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimPrefix(s, "www.")
+	return strings.Trim(s, ".")
 }
 
 // HandleNewSubscribeFast 在新建订阅 60 秒冷静期内快速收紧追新订阅至 Tier 1。

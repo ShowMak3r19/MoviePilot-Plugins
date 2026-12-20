@@ -45,10 +45,13 @@ func (m *memKV) KVSet(_ context.Context, key string, value any) error {
 type mockHostAPI struct {
 	mu             sync.Mutex
 	sites          []SiteInfo
+	siteStats      []SiteStatistic
+	siteStatsErr   error
 	subs           map[int64]*SubscribeRecord
 	metas          map[int64]*MediaMeta
 	feeds          map[int64][]TorrentResource
 	feedErrors     map[int64]error
+	feedCalls      map[int64]int
 	keywordResults map[int64][]TorrentResource
 	keywordErrors  map[int64]error
 	keywordCalls   map[int64]int
@@ -78,6 +81,7 @@ func newMockHostAPI() *mockHostAPI {
 		metas:          map[int64]*MediaMeta{},
 		feeds:          map[int64][]TorrentResource{},
 		feedErrors:     map[int64]error{},
+		feedCalls:      map[int64]int{},
 		keywordResults: map[int64][]TorrentResource{},
 		keywordErrors:  map[int64]error{},
 		keywordCalls:   map[int64]int{},
@@ -95,6 +99,15 @@ func newMockHostAPI() *mockHostAPI {
 
 func (m *mockHostAPI) ListSites(_ context.Context) ([]SiteInfo, error) {
 	return append([]SiteInfo(nil), m.sites...), nil
+}
+
+func (m *mockHostAPI) GetSiteStatistics(_ context.Context) ([]SiteStatistic, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.siteStatsErr != nil {
+		return nil, m.siteStatsErr
+	}
+	return append([]SiteStatistic(nil), m.siteStats...), nil
 }
 
 func (m *mockHostAPI) ListSubscribes(_ context.Context) ([]*SubscribeRecord, error) {
@@ -169,6 +182,7 @@ func (m *mockHostAPI) FetchSiteResources(_ context.Context, siteID int64, keywor
 		}
 		return append([]TorrentResource(nil), m.keywordResults[siteID]...), nil
 	}
+	m.feedCalls[siteID]++
 	if err := m.feedErrors[siteID]; err != nil {
 		return nil, err
 	}
@@ -1035,5 +1049,96 @@ func TestChasingPKVerificationNotBlockedByOldMinSeedersPreFilter(t *testing.T) {
 	rec, _ := p.store.GetRoute(context.Background(), 1700)
 	if _, ok := rec.Watches["E03"]; !ok {
 		t.Fatalf("brand-new 1-seeder chasing torrent must pass PK verification and start E03 watch, got %+v", rec.Watches)
+	}
+}
+
+func TestRunTickSkipsCircuitOpenAndNearTrippedSites(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 1, 12, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.siteStats = []SiteStatistic{
+		{Domain: "pterclub.net", CircuitOpen: true, ConsecutiveFails: 3, LastError: "HTTP 522"},
+		{Domain: "www.hdsky.me", CircuitOpen: false, ConsecutiveFails: 2, LastError: "timeout"},
+		{Domain: "ptchdbits.co", CircuitOpen: false, ConsecutiveFails: 1, LastError: "transient"},
+	}
+	mock.subs[1710] = &SubscribeRecord{
+		ID: 1710, Name: "健康退让测试剧", Type: "电视剧", Season: intPtr(1), TotalEpisode: 12, LackEpisode: 12,
+		State: "R", Date: t0.Add(-1 * time.Hour).Format("2006-01-02 15:04:05"),
+	}
+	mock.metas[1710] = &MediaMeta{Type: "电视剧", Title: "健康退让测试剧", Status: "Returning Series"}
+	mock.feeds[4] = []TorrentResource{{SiteID: 4, Title: "其他剧集 S01E01 1080p 中字", Seeders: 10}}
+	mock.feeds[12] = []TorrentResource{{SiteID: 12, Title: "其他剧集2 S01E01 1080p 中字", Seeders: 10}}
+	mock.feeds[2] = []TorrentResource{{SiteID: 2, Title: "其他剧集3 S01E01 1080p 中字", Seeders: 10}}
+	mock.feeds[8] = []TorrentResource{{SiteID: 8, Title: "其他剧集4 S01E01 1080p 中字", Seeders: 10}}
+
+	p := newTestPlugin(mock, t0, true)
+	stats, err := p.RunTick(context.Background(), true)
+	if err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	// 猫站(10, 熔断) 和 天空(3, 连败2次) 必须在首页流扫描和冷启动探测中全部跳过
+	if mock.feedCalls[10] != 0 || mock.keywordCalls[10] != 0 {
+		t.Fatalf("circuit-open site pterclub(10) must not be hit, feed=%d kw=%d", mock.feedCalls[10], mock.keywordCalls[10])
+	}
+	if mock.feedCalls[3] != 0 || mock.keywordCalls[3] != 0 {
+		t.Fatalf("near-tripped site hdsky(3) must not be hit, feed=%d kw=%d", mock.feedCalls[3], mock.keywordCalls[3])
+	}
+	// 连败 1 次的彩虹岛(4) 和其他健康站应正常扫描
+	if mock.feedCalls[4] != 1 || mock.feedCalls[12] != 1 || mock.feedCalls[2] != 1 || mock.feedCalls[8] != 1 {
+		t.Fatalf("healthy/1-fail sites must be scanned once, got feedCalls=%+v", mock.feedCalls)
+	}
+	if len(stats.SkippedUnhealthySites) != 2 {
+		t.Fatalf("expected 2 skipped unhealthy sites, got %+v", stats.SkippedUnhealthySites)
+	}
+}
+
+func TestRunTickHealthThresholdZeroOnlySkipsCircuitOpen(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 1, 12, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.siteStats = []SiteStatistic{
+		{Domain: "pterclub.net", CircuitOpen: true, ConsecutiveFails: 3},
+		{Domain: "hdsky.me", CircuitOpen: false, ConsecutiveFails: 2},
+	}
+	mock.subs[1711] = &SubscribeRecord{
+		ID: 1711, Name: "仅跳熔断测试", Type: "电视剧", Season: intPtr(1), TotalEpisode: 12, LackEpisode: 10,
+		State: "R", CompletedEpisodes: []int{1, 2},
+	}
+	mock.metas[1711] = &MediaMeta{Type: "电视剧", Title: "仅跳熔断测试", Status: "Returning Series"}
+	mock.feeds[3] = []TorrentResource{{SiteID: 3, Title: "其他 S01E01 中字", Seeders: 5}}
+
+	p := newTestPlugin(mock, t0, true)
+	p.cfg.UnhealthyFailThreshold = 0
+	stats, err := p.RunTick(context.Background(), true)
+	if err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	if mock.feedCalls[10] != 0 {
+		t.Fatalf("circuit-open site pterclub(10) must still be skipped when threshold=0")
+	}
+	if mock.feedCalls[3] != 1 {
+		t.Fatalf("hdsky(3) with 2 fails should be scanned when threshold=0, got %d", mock.feedCalls[3])
+	}
+	if len(stats.SkippedUnhealthySites) != 1 {
+		t.Fatalf("expected 1 skipped site, got %+v", stats.SkippedUnhealthySites)
+	}
+}
+
+func TestRunTickDegradesGracefullyWhenSiteStatisticFails(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 1, 12, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.siteStatsErr = errors.New("statistic endpoint 500")
+	mock.subs[1712] = &SubscribeRecord{
+		ID: 1712, Name: "降级测试", Type: "电视剧", Season: intPtr(1), TotalEpisode: 12, LackEpisode: 10,
+		State: "R", CompletedEpisodes: []int{1, 2},
+	}
+	mock.metas[1712] = &MediaMeta{Type: "电视剧", Title: "降级测试", Status: "Returning Series"}
+	mock.feeds[4] = []TorrentResource{{SiteID: 4, Title: "降级测试 S01E03 1080p 中字", Seeders: 10}}
+
+	p := newTestPlugin(mock, t0, true)
+	stats, err := p.RunTick(context.Background(), true)
+	if err != nil {
+		t.Fatalf("RunTick should degrade gracefully when site/statistic fails, got %v", err)
+	}
+	if mock.feedCalls[4] != 1 || stats.FeedTorrents != 1 {
+		t.Fatalf("expected normal scan when site/statistic fails, feedCalls=%+v torrents=%d", mock.feedCalls, stats.FeedTorrents)
 	}
 }

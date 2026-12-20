@@ -3,7 +3,7 @@ package main
 const (
 	pluginID      = "SmartSiteRouter"
 	pluginName    = "智能梯队选站"
-	pluginVersion = "1.0.5"
+	pluginVersion = "1.0.6"
 
 	defaultMPAPIURL  = "http://127.0.0.1:13000"
 	defaultTMDBBase  = "https://api.themoviedb.org/3"
@@ -54,6 +54,14 @@ type SiteInfo struct {
 	Domain   string `json:"domain"`
 	IsActive bool   `json:"is_active"`
 	Pri      int    `json:"pri"`
+}
+
+// SiteStatistic 映射 GET /api/v1/site/statistic 返回的站点实时健康与熔断快照。
+type SiteStatistic struct {
+	Domain           string `json:"domain"`
+	ConsecutiveFails int    `json:"consecutive_fails,omitempty"`
+	CircuitOpen      bool   `json:"circuit_open,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
 }
 
 // SubscribeRecord 映射 MP-Go /api/v1/subscribe 记录。

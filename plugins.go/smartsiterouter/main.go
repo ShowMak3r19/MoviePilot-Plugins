@@ -319,6 +319,9 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 		}
 		msg := fmt.Sprintf("完成：纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，正式变更 %d / 观察拟议 %d",
 			stats.ManagedSubs, stats.ChasingSubs, stats.OldSubs, stats.FeedTorrents, stats.VerifiedMatches, stats.ChangesApplied, stats.ChangesPlanned)
+		if len(stats.SkippedUnhealthySites) > 0 {
+			msg += fmt.Sprintf("，健康退让 %d 站[%s]", len(stats.SkippedUnhealthySites), strings.Join(stats.SkippedUnhealthySites, ","))
+		}
 		return pluginsdk.OK(map[string]any{"message": msg, "stats": stats}, msg)
 	case "/reconcile":
 		stats, err := p.RunTick(ctx, false)

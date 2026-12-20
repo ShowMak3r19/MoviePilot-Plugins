@@ -296,6 +296,7 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 					SubmitMethod: "POST",
 					Fields: []pluginsdk.UIFormField{
 						{Key: "scan_interval_minutes", Label: "他站最新流扫描周期（分钟）", Type: "number", Default: 20, Help: "每轮仅拉取非观众站第 1 页最新资源（6 次请求覆盖全部订阅）"},
+						{Key: "unhealthy_fail_threshold", Label: "健康退让连败阈值", Type: "number", Default: 2, Help: "已熔断站点始终跳过；非 0 时对连续失败达到该次数的站点本轮也主动退让，避免补刀推爆熔断（0=仅跳过已熔断）"},
 						{Key: "new_sub_watch_interval", Label: "新订阅极速监听（秒）", Type: "number", Default: 10, Help: "抢在 MP 60 秒首搜冷静期前把新建追新订阅收紧为 Tier 1（0=关闭）"},
 						{Key: "cold_probe_max_per_run", Label: "单轮补充探测配额", Type: "number", Default: 5, Help: "每轮最多对多少条首页流未命中的追新订阅做一次关键词补探，保护站点频控"},
 						{Key: "cold_probe_cooldown_hours", Label: "单订阅补充探测冷却（小时）", Type: "number", Default: 3, Help: "同一订阅两次关键词补探之间的最小间隔"},

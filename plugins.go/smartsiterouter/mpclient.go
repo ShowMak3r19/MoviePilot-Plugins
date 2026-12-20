@@ -23,6 +23,7 @@ const defaultTMDBAPIKey = "db55323b8d3e4154498498a75642b381"
 // HostAPI 抽象所有宿主 UDS / MP 本机 REST / TMDB 调用，便于单元测试完全 Mock。
 type HostAPI interface {
 	ListSites(ctx context.Context) ([]SiteInfo, error)
+	GetSiteStatistics(ctx context.Context) ([]SiteStatistic, error)
 	ListSubscribes(ctx context.Context) ([]*SubscribeRecord, error)
 	GetSubscribe(ctx context.Context, id int64) (*SubscribeRecord, error)
 	UpdateSubscribe(ctx context.Context, id int64, patch map[string]any) error
@@ -153,6 +154,27 @@ func (c *MPClient) ListSites(ctx context.Context) ([]SiteInfo, error) {
 		return nil, err
 	}
 	return nil, fmt.Errorf("GET /api/v1/site 返回 HTTP %d", code)
+}
+
+func (c *MPClient) GetSiteStatistics(ctx context.Context) ([]SiteStatistic, error) {
+	raw, code, err := c.doMP(ctx, http.MethodGet, "/api/v1/site/statistic", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("GET /api/v1/site/statistic 返回 HTTP %d", code)
+	}
+	var list []SiteStatistic
+	if json.Unmarshal(raw, &list) == nil && list != nil {
+		return list, nil
+	}
+	var env struct {
+		Data []SiteStatistic `json:"data"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.Data != nil {
+		return env.Data, nil
+	}
+	return nil, nil
 }
 
 func (c *MPClient) ListSubscribes(ctx context.Context) ([]*SubscribeRecord, error) {
