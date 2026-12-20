@@ -249,13 +249,25 @@ func (c Config) BuildCronJobs() []pluginsdk.CronJobSpec {
 	if interval < 10 {
 		interval = 20
 	}
-	expr := fmt.Sprintf("*/%d * * * *", interval)
+	var expr string
 	if interval >= 60 {
 		hours := interval / 60
 		if hours < 1 {
 			hours = 1
 		}
-		expr = fmt.Sprintf("0 */%d * * *", hours)
+		// 偏移至 :12 避开各站整点维护/备份窗口
+		expr = fmt.Sprintf("12 */%d * * *", hours)
+	} else {
+		// 错开 :00~:10 整点高峰（如 20m → 12,32,52；30m → 12,42；10m → 7,17,27,37,47,57）
+		offset := 12
+		if offset >= interval {
+			offset = interval/2 + 2
+		}
+		var mins []string
+		for m := offset; m < 60; m += interval {
+			mins = append(mins, fmt.Sprintf("%d", m))
+		}
+		expr = strings.Join(mins, ",") + " * * * *"
 	}
 	return []pluginsdk.CronJobSpec{
 		{

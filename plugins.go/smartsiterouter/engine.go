@@ -350,6 +350,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		Tor  TorrentResource
 	}
 	var feedPool []taggedTorrent
+	unhealthySites := map[int64]bool{}
 	if scanFeeds && len(chasingSubs) > 0 {
 		nonT1 := append(append([]int64(nil), tiers.Tier2IDs...), tiers.Tier3IDs...)
 		var feedMu sync.Mutex
@@ -370,7 +371,15 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				items, ferr := p.api.FetchSiteResources(ctx, siteID, "")
 				if ferr != nil {
 					feedMu.Lock()
+					unhealthySites[siteID] = true
 					stats.Errors = append(stats.Errors, fmt.Sprintf("扫描[%s]失败: %v", sInfo.Name, ferr))
+					feedMu.Unlock()
+					return
+				}
+				if len(items) == 0 {
+					// 首页返回空通常意味着超时或已熔断跳过，本轮冷启动不再重复打该站
+					feedMu.Lock()
+					unhealthySites[siteID] = true
 					feedMu.Unlock()
 					return
 				}
@@ -484,7 +493,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				stats.ColdProbes++
 				rec.LastColdProbeAt = now.Unix()
 				routesDirty = true
-				probeItems := p.runColdProbe(ctx, s, meta, tiers, cfg, now)
+				probeItems := p.runColdProbe(ctx, s, meta, tiers, cfg, now, unhealthySites)
 				matched = append(matched, probeItems...)
 			}
 
@@ -882,7 +891,7 @@ func (p *Plugin) resolveMetasConcurrent(ctx context.Context, subs []*SubscribeRe
 	return out
 }
 
-func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution, cfg Config, now time.Time) []matchedCandidate {
+func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution, cfg Config, now time.Time, unhealthySites map[int64]bool) []matchedCandidate {
 	kw := strings.TrimSpace(sub.IMDBID)
 	if kw == "" && meta != nil && strings.TrimSpace(meta.IMDBID) != "" {
 		kw = strings.TrimSpace(meta.IMDBID)
@@ -900,9 +909,18 @@ func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *M
 			if ctx.Err() != nil {
 				return
 			}
+			if unhealthySites[sid] {
+				continue
+			}
 			sInfo := tiers.ByID[sid]
 			items, err := p.api.FetchSiteResources(ctx, sid, kw)
-			if err != nil || len(items) == 0 {
+			if err != nil {
+				if unhealthySites != nil {
+					unhealthySites[sid] = true
+				}
+				continue
+			}
+			if len(items) == 0 {
 				continue
 			}
 			foundInSite := false

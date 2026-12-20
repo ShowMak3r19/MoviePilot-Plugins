@@ -3,7 +3,7 @@ runtime: binary
 id: SmartSiteRouter
 storage_namespace: SmartSiteRouter
 name: 智能梯队选站
-version: 1.0.2
+version: 1.0.3
 min_core_version: "1.0.0"
 description: 面向追新吃 115 秒传与老资源防死种的三档梯队动态选站管家：全部追新从 Tier 1（观众）起跑，低频扫描非观众站最新流并经原生规则引擎 L1 验真，仅当他站出现合规可用资源后启动倒计时（Tier 1 4h → Tier 2 6h → 全站），单集入库后自动收回 Tier 1；老剧/已完结/老电影自动全站并叠加最低做种数前置规则组，连续无源自动卸下兜底。默认开启观察模式（Dry-Run）零侵入验证。
 author: ShowMak3r19
@@ -35,7 +35,7 @@ http_proxy:
 cron_jobs:
   - id: SmartSiteRouter_tick
     name: 梯队流探测与状态推进
-    expr: "*/20 * * * *"
+    expr: "12,32,52 * * * *"
     action: /tick
     description: 定时扫描非观众站最新流、L1 规则验真、推进三档倒计时与管理老资源做种门槛
 sidebar_nav:

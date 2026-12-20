@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +48,10 @@ type mockHostAPI struct {
 	subs           map[int64]*SubscribeRecord
 	metas          map[int64]*MediaMeta
 	feeds          map[int64][]TorrentResource
+	feedErrors     map[int64]error
 	keywordResults map[int64][]TorrentResource
+	keywordErrors  map[int64]error
+	keywordCalls   map[int64]int
 	globalGroups   []string
 	profiles       []FilterProfileSummary
 	decisions      map[int64]*DecisionSummary
@@ -72,7 +76,10 @@ func newMockHostAPI() *mockHostAPI {
 		subs:           map[int64]*SubscribeRecord{},
 		metas:          map[int64]*MediaMeta{},
 		feeds:          map[int64][]TorrentResource{},
+		feedErrors:     map[int64]error{},
 		keywordResults: map[int64][]TorrentResource{},
+		keywordErrors:  map[int64]error{},
+		keywordCalls:   map[int64]int{},
 		globalGroups:   []string{"前置过滤", "华语电影", "外语电影", "国产剧", "欧美剧", "日韩剧"},
 		profiles: []FilterProfileSummary{
 			{Name: "前置过滤", Enabled: true, IsPreFilter: true},
@@ -155,7 +162,14 @@ func (m *mockHostAPI) FetchSiteResources(_ context.Context, siteID int64, keywor
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if strings.TrimSpace(keyword) != "" {
+		m.keywordCalls[siteID]++
+		if err := m.keywordErrors[siteID]; err != nil {
+			return nil, err
+		}
 		return append([]TorrentResource(nil), m.keywordResults[siteID]...), nil
+	}
+	if err := m.feedErrors[siteID]; err != nil {
+		return nil, err
 	}
 	return append([]TorrentResource(nil), m.feeds[siteID]...), nil
 }
@@ -693,5 +707,90 @@ func TestDryRunAuditDeduplication(t *testing.T) {
 	}
 	if got := len(p.store.ReadAudit(ctx)); got != 3 {
 		t.Fatalf("tick5 escalation to Tier2 expected 3 audit entries, got %d", got)
+	}
+}
+
+func TestRunTickSkipsUnhealthySitesInColdProbe(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 3, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+
+	// 天空(3)首页超时报错，憨憨(12)首页返回空（如已熔断跳过），其余站点首页返回 1 条无关资源表示健康
+	mock.feedErrors[3] = errors.New("context deadline exceeded")
+	unrelated := []TorrentResource{{Title: "Unrelated Movie 2026 1080p", Seeders: 10}}
+	mock.feeds[4] = unrelated
+	mock.feeds[2] = unrelated
+	mock.feeds[10] = unrelated
+	mock.feeds[8] = unrelated
+
+	// 彩虹岛(4)首页正常，但在首条冷启动探测时突发超时，后续同轮冷启动也必须跳过它
+	mock.keywordErrors[4] = errors.New("timeout")
+
+	// 两条待冷启动追新订阅（均无已入库集）
+	for _, id := range []int64{901, 902} {
+		mock.subs[id] = &SubscribeRecord{
+			ID:            id,
+			Name:          "冷启动测试剧",
+			IMDBID:        "tt9999000",
+			Type:          "电视剧",
+			Season:        intPtr(1),
+			TotalEpisode:  12,
+			LackEpisode:   12,
+			State:         "R",
+			MediaCategory: "欧美剧",
+			Sites:         []int64{9},
+		}
+		mock.metas[id] = &MediaMeta{
+			Type:   "电视剧",
+			Title:  "冷启动测试剧",
+			Status: "Returning Series",
+		}
+	}
+
+	p := newTestPlugin(mock, t0, true)
+	p.cfg.ColdProbeMaxPerRun = 3
+	stats, err := p.RunTick(context.Background(), true)
+	if err != nil {
+		t.Fatalf("RunTick failed: %v", err)
+	}
+	if stats.ColdProbes != 2 {
+		t.Fatalf("expected 2 cold probes, got %d", stats.ColdProbes)
+	}
+	if got := mock.keywordCalls[3]; got != 0 {
+		t.Fatalf("feed-error site HDSky(3) must not be probed in same tick, got %d calls", got)
+	}
+	if got := mock.keywordCalls[12]; got != 0 {
+		t.Fatalf("empty-feed site HanHan(12) must not be probed in same tick, got %d calls", got)
+	}
+	if got := mock.keywordCalls[4]; got != 1 {
+		t.Fatalf("cold-probe-error site CHDBits(4) must be short-circuited after 1 error, got %d calls", got)
+	}
+	if got := mock.keywordCalls[2]; got != 2 {
+		t.Fatalf("healthy site M-Team(2) expected 2 cold probe calls, got %d", got)
+	}
+}
+
+func TestBuildCronJobsAvoidsTopOfHour(t *testing.T) {
+	cases := []struct {
+		interval int
+		want     string
+	}{
+		{20, "12,32,52 * * * *"},
+		{30, "12,42 * * * *"},
+		{15, "12,27,42,57 * * * *"},
+		{10, "7,17,27,37,47,57 * * * *"},
+		{60, "12 */1 * * *"},
+		{120, "12 */2 * * *"},
+	}
+	for _, tc := range cases {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+		cfg.ScanIntervalMinutes = tc.interval
+		jobs := cfg.BuildCronJobs()
+		if len(jobs) != 1 {
+			t.Fatalf("interval=%d expected 1 cron job, got %d", tc.interval, len(jobs))
+		}
+		if jobs[0].Expr != tc.want {
+			t.Fatalf("interval=%d expected expr %q, got %q", tc.interval, tc.want, jobs[0].Expr)
+		}
 	}
 }
