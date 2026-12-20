@@ -3,7 +3,7 @@ package main
 const (
 	pluginID      = "SmartSiteRouter"
 	pluginName    = "智能梯队选站"
-	pluginVersion = "1.0.3"
+	pluginVersion = "1.0.4"
 
 	defaultMPAPIURL  = "http://127.0.0.1:13000"
 	defaultTMDBBase  = "https://api.themoviedb.org/3"
@@ -115,6 +115,22 @@ type FilterProfileSummary struct {
 	IsPreFilter bool   `json:"is_pre_filter,omitempty"`
 	MediaType   string `json:"media_type,omitempty"`
 	Category    string `json:"category,omitempty"`
+}
+
+// SubscribeCategoryRuleSummary 映射 MP-Go SubscribeCategoryRules 运行时动态填充规则。
+type SubscribeCategoryRuleSummary struct {
+	ID         string   `json:"id,omitempty"`
+	Enabled    *bool    `json:"enabled,omitempty"`
+	Type       string   `json:"type,omitempty"`
+	MediaType  string   `json:"media_type,omitempty"`
+	Category   string   `json:"category,omitempty"`
+	Categories []string `json:"categories,omitempty"`
+	Resolution string   `json:"resolution,omitempty"`
+	Quality    string   `json:"quality,omitempty"`
+	Effect     string   `json:"effect,omitempty"`
+	Include    string   `json:"include,omitempty"`
+	Exclude    string   `json:"exclude,omitempty"`
+	Sites      []int64  `json:"sites,omitempty"`
 }
 
 // DecisionSummary 映射 GET /api/v1/subscribe/{id}/decisions。

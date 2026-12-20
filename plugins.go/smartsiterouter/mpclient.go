@@ -31,6 +31,7 @@ type HostAPI interface {
 	FetchSiteResources(ctx context.Context, siteID int64, keyword string) ([]TorrentResource, error)
 	GetSubscribeFilterRuleGroups(ctx context.Context) ([]string, error)
 	GetFilterProfiles(ctx context.Context) ([]FilterProfileSummary, error)
+	GetSubscribeCategoryRules(ctx context.Context) ([]SubscribeCategoryRuleSummary, error)
 	EvaluateRulePK(ctx context.Context, profileName string, cands []RuleTestCandidate) ([]RuleTestResult, error)
 	FetchMediaMeta(ctx context.Context, sub *SubscribeRecord) (*MediaMeta, error)
 	SendNotify(ctx context.Context, req pluginsdk.NotifyMessageRequest) error
@@ -342,6 +343,25 @@ func (c *MPClient) GetFilterProfiles(ctx context.Context) ([]FilterProfileSummar
 		return nil, err
 	}
 	var out []FilterProfileSummary
+	if err := json.Unmarshal(val, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *MPClient) GetSubscribeCategoryRules(ctx context.Context) ([]SubscribeCategoryRuleSummary, error) {
+	raw, code, err := c.doMP(ctx, http.MethodGet, "/api/v1/system/setting/SubscribeCategoryRules", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("读取 SubscribeCategoryRules 返回 HTTP %d", code)
+	}
+	val, err := unwrapSettingRaw(raw)
+	if err != nil || len(val) == 0 {
+		return nil, err
+	}
+	var out []SubscribeCategoryRuleSummary
 	if err := json.Unmarshal(val, &out); err != nil {
 		return nil, err
 	}

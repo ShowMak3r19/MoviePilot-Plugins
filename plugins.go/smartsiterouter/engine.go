@@ -153,15 +153,34 @@ func ClassifySubscribeMode(sub *SubscribeRecord, meta *MediaMeta, cfg Config, no
 	return ModeChasing, "剧集追新"
 }
 
-// EvaluateChasingTier 计算追新订阅的目标梯队与下次升级时间（严格两段制：Tier1 -> 4h -> Tier2 -> 6h -> Tier3）。
+// EvaluateChasingTier 计算追新订阅的目标梯队与下次升级时间。
+// 支持「尊重原站点池上限」：若有效站点池内无 Tier 2 站点（如日番 [观众,青蛙]），满 Tier 1 等待后直接放开至有效站点池，不空等 Tier 2。
 func EvaluateChasingTier(
 	rec *RouteRecord,
 	sub *SubscribeRecord,
 	cfg Config,
+	tiers *TierResolution,
+	effPool []int64,
 	now time.Time,
 ) (TierLevel, int64, string) {
 	if rec.ManualOverrideTier >= Tier1 && rec.ManualOverrideTier <= Tier3 {
 		return rec.ManualOverrideTier, 0, fmt.Sprintf("手动指定 %s", rec.ManualOverrideTier.Label())
+	}
+
+	// 检查有效站点池约束：若有效池不含 Tier 1，直接保持原池不干预
+	origPoolLimited := len(effPool) > 0 && tiers != nil
+	hasPoolT2 := true
+	if origPoolLimited {
+		poolT1 := intersectSiteIDs(tiers.Tier1IDs, effPool)
+		poolT2 := intersectSiteIDs(tiers.Tier2IDs, effPool)
+		poolT3 := intersectSiteIDs(tiers.Tier3IDs, effPool)
+		if len(poolT1) == 0 {
+			return Tier3, 0, "原站点池不含观众站，保持原站点池"
+		}
+		if len(poolT2) == 0 && len(poolT3) == 0 {
+			return Tier1, 0, "原站点池仅含观众站，保持不变"
+		}
+		hasPoolT2 = len(poolT2) > 0
 	}
 
 	nowUnix := now.Unix()
@@ -223,12 +242,25 @@ func EvaluateChasingTier(
 			t1ReadyAt = subCreated + graceSec
 		}
 
+		nextLabel := "Tier2"
+		if origPoolLimited && !hasPoolT2 {
+			nextLabel = "原站点池"
+		}
 		if nowUnix < t1ReadyAt {
 			rem := formatRemaining(t1ReadyAt - nowUnix)
 			src := nonEmptyOr(w.Tier2Site, w.Tier3Site)
-			notes = append(notes, fmt.Sprintf("%s 已见于[%s]，距升 Tier2 还剩 %s", watchLabel(w), src, rem))
+			notes = append(notes, fmt.Sprintf("%s 已见于[%s]，距升 %s 还剩 %s", watchLabel(w), src, nextLabel, rem))
 			if earliestNext == 0 || t1ReadyAt < earliestNext {
 				earliestNext = t1ReadyAt
+			}
+			continue
+		}
+
+		// 若原站点池内无 Tier 2 站点（例如日番 [观众,青蛙]），满 Tier 1 后直接升回原站点池
+		if origPoolLimited && !hasPoolT2 && w.Tier3FirstSeen > 0 {
+			notes = append(notes, fmt.Sprintf("%s 已升回原站点池[%s]", watchLabel(w), w.Tier3Site))
+			if Tier3 > bestTier {
+				bestTier = Tier3
 			}
 			continue
 		}
@@ -303,6 +335,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 	globalGroups, _ := p.api.GetSubscribeFilterRuleGroups(ctx)
 	profiles, _ := p.api.GetFilterProfiles(ctx)
+	catRules, _ := p.api.GetSubscribeCategoryRules(ctx)
 	minSeedersProfileReady := hasEnabledPreFilterProfile(profiles, cfg.OldMinSeedersProfile)
 
 	excludeIDs := toLowerSet(webui.SplitCSV(cfg.ExcludeSubIDs))
@@ -462,10 +495,21 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		var statusNote string
 		needSearch := false
 
+		catRule := matchSubscribeCategoryRule(s, catRules)
+		effPool := resolveEffectiveSitePool(rec.OrigSites, catRule, tiers, cfg.RespectOrigSitePool)
+
 		if rec.Mode == ModeChasing {
-			// A. 用首页流候选匹配 + 新鲜度校验 + L1 验真
+			var origAllowed map[int64]bool
+			if len(effPool) > 0 {
+				origAllowed = int64SliceToSet(effPool)
+			}
+
+			// A. 用首页流候选匹配 + 原站点池过滤 + 新鲜度校验 + 订阅与分类规则校验 + L1 验真
 			var matched []matchedCandidate
 			for _, ft := range feedPool {
+				if origAllowed != nil && !origAllowed[ft.Site.ID] {
+					continue
+				}
 				if !isFreshChasingTorrent(ft.Tor, cfg, now) {
 					continue
 				}
@@ -473,7 +517,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				if len(watchKeys) == 0 {
 					continue
 				}
-				if !passSubscribeLocalFilter(s, ft.Tor) {
+				if !passSubscribeLocalFilter(s, catRule, ft.Tor) {
 					continue
 				}
 				matched = append(matched, matchedCandidate{
@@ -484,7 +528,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				})
 			}
 
-			// B. 仅对尚无已入库集的新订阅，在限额与时间预算（15s）内做冷启动补充探测
+			// B. 仅对新建 24h 内且尚无已入库集的新订阅做最多 1 次冷启动补探（避免待出源电影循环空扫触发站点熔断）
 			if scanFeeds && len(matched) == 0 && len(rec.Watches) == 0 &&
 				coldProbeUsed < cfg.ColdProbeMaxPerRun &&
 				time.Since(tickStarted) < 15*time.Second &&
@@ -493,7 +537,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				stats.ColdProbes++
 				rec.LastColdProbeAt = now.Unix()
 				routesDirty = true
-				probeItems := p.runColdProbe(ctx, s, meta, tiers, cfg, now, unhealthySites)
+				probeItems := p.runColdProbe(ctx, s, meta, catRule, origAllowed, tiers, cfg, now, unhealthySites)
 				matched = append(matched, probeItems...)
 			}
 
@@ -508,21 +552,21 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 				}
 			}
 
-			// D. 推进两段倒计时并算出目标梯队
+			// D. 推进两段倒计时并算出目标梯队与目标站点（受有效站点池上限约束）
 			prevTier := rec.AppliedTier
 			if prevTier == 0 {
 				prevTier = inferCurrentTier(s.Sites, tiers)
 			}
-			targetTier, nextTrans, statusNote = EvaluateChasingTier(rec, s, cfg, now)
-			targetSites = tiers.TargetSitesForTier(targetTier)
+			targetTier, nextTrans, statusNote = EvaluateChasingTier(rec, s, cfg, tiers, effPool, now)
+			targetSites = resolveTargetSitesWithPool(targetTier, effPool, tiers)
 			targetGroups = append([]string(nil), rec.OrigFilterGroups...)
 			if targetTier > prevTier && prevTier > 0 {
 				needSearch = cfg.TriggerSearchOnUpgrade
 			}
 		} else {
-			// 老资源：全站放开 + 叠加最低做种前置规则 + 检查连续无源兜底
+			// 老资源：放开至有效站点池上限（原全站或仅 Tier1 则放开全站）+ 叠加最低做种前置规则 + 检查连续无源兜底
 			targetTier = Tier3
-			targetSites = []int64{}
+			targetSites = resolveTargetSitesWithPool(Tier3, effPool, tiers)
 			targetGroups = append([]string(nil), rec.OrigFilterGroups...)
 
 			if cfg.OldMinSeedersProfile != "" && minSeedersProfileReady {
@@ -709,7 +753,10 @@ func (p *Plugin) HandleNewSubscribeFast(ctx context.Context, sub *SubscribeRecor
 	}
 
 	if mode == ModeChasing {
-		t1Sites := tiers.TargetSitesForTier(Tier1)
+		catRules, _ := p.api.GetSubscribeCategoryRules(ctx)
+		catRule := matchSubscribeCategoryRule(sub, catRules)
+		effPool := resolveEffectiveSitePool(rec.OrigSites, catRule, tiers, cfg.RespectOrigSitePool)
+		t1Sites := resolveTargetSitesWithPool(Tier1, effPool, tiers)
 		rec.PlannedTier = Tier1
 		rec.PlannedSites = t1Sites
 		rec.PlannedFilterGroups = append([]string(nil), sub.FilterGroups...)
@@ -891,7 +938,7 @@ func (p *Plugin) resolveMetasConcurrent(ctx context.Context, subs []*SubscribeRe
 	return out
 }
 
-func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, tiers *TierResolution, cfg Config, now time.Time, unhealthySites map[int64]bool) []matchedCandidate {
+func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *MediaMeta, catRule *SubscribeCategoryRuleSummary, origAllowed map[int64]bool, tiers *TierResolution, cfg Config, now time.Time, unhealthySites map[int64]bool) []matchedCandidate {
 	kw := strings.TrimSpace(sub.IMDBID)
 	if kw == "" && meta != nil && strings.TrimSpace(meta.IMDBID) != "" {
 		kw = strings.TrimSpace(meta.IMDBID)
@@ -910,6 +957,9 @@ func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *M
 				return
 			}
 			if unhealthySites[sid] {
+				continue
+			}
+			if origAllowed != nil && !origAllowed[sid] {
 				continue
 			}
 			sInfo := tiers.ByID[sid]
@@ -938,7 +988,7 @@ func (p *Plugin) runColdProbe(ctx context.Context, sub *SubscribeRecord, meta *M
 					continue
 				}
 				wks := matchTorrentToSubscribe(sub, meta, it)
-				if len(wks) == 0 || !passSubscribeLocalFilter(sub, it) {
+				if len(wks) == 0 || !passSubscribeLocalFilter(sub, catRule, it) {
 					continue
 				}
 				out = append(out, matchedCandidate{Tier: tLevel, Site: sInfo, Tor: it, WatchKeys: wks})
@@ -1204,37 +1254,149 @@ func parseTorrentSeasonEpisodes(title, desc string) (season int, episodes []int,
 	return season, episodes, isPack
 }
 
-func passSubscribeLocalFilter(sub *SubscribeRecord, tor TorrentResource) bool {
+func passSubscribeLocalFilter(sub *SubscribeRecord, catRule *SubscribeCategoryRuleSummary, tor TorrentResource) bool {
 	if sub == nil {
 		return true
 	}
+	effInc := strings.TrimSpace(sub.Include)
+	effExc := strings.TrimSpace(sub.Exclude)
+	effRes := strings.TrimSpace(sub.Resolution)
+	effQual := strings.TrimSpace(sub.Quality)
+	effEff := strings.TrimSpace(sub.Effect)
+	if catRule != nil {
+		if effInc == "" {
+			effInc = strings.TrimSpace(catRule.Include)
+		}
+		if effExc == "" {
+			effExc = strings.TrimSpace(catRule.Exclude)
+		}
+		if effRes == "" {
+			effRes = strings.TrimSpace(catRule.Resolution)
+		}
+		if effQual == "" {
+			effQual = strings.TrimSpace(catRule.Quality)
+		}
+		if effEff == "" {
+			effEff = strings.TrimSpace(catRule.Effect)
+		}
+	}
 	combined := strings.TrimSpace(tor.Title + " " + tor.Description + " " + strings.Join(tor.Labels, " "))
-	if inc := strings.TrimSpace(sub.Include); inc != "" {
-		if re, err := regexp.Compile("(?i)" + inc); err == nil && !re.MatchString(combined) {
+	if effInc != "" {
+		if re, err := regexp.Compile("(?i)" + effInc); err == nil && !re.MatchString(combined) {
 			return false
 		}
 	}
-	if exc := strings.TrimSpace(sub.Exclude); exc != "" {
-		if re, err := regexp.Compile("(?i)" + exc); err == nil && re.MatchString(combined) {
+	if effExc != "" {
+		if re, err := regexp.Compile("(?i)" + effExc); err == nil && re.MatchString(combined) {
 			return false
 		}
 	}
-	if res := strings.TrimSpace(sub.Resolution); res != "" {
-		if re, err := regexp.Compile("(?i)" + res); err == nil && !re.MatchString(combined) {
+	if effRes != "" {
+		if re, err := regexp.Compile("(?i)" + effRes); err == nil && !re.MatchString(combined) {
 			return false
 		}
 	}
-	if qual := strings.TrimSpace(sub.Quality); qual != "" {
-		if re, err := regexp.Compile("(?i)" + qual); err == nil && !re.MatchString(combined) {
+	if effQual != "" {
+		if re, err := regexp.Compile("(?i)" + effQual); err == nil && !re.MatchString(combined) {
 			return false
 		}
 	}
-	if eff := strings.TrimSpace(sub.Effect); eff != "" {
-		if re, err := regexp.Compile("(?i)" + eff); err == nil && !re.MatchString(combined) {
+	if effEff != "" {
+		if re, err := regexp.Compile("(?i)" + effEff); err == nil && !re.MatchString(combined) {
 			return false
 		}
 	}
 	return true
+}
+
+func matchSubscribeCategoryRule(sub *SubscribeRecord, rules []SubscribeCategoryRuleSummary) *SubscribeCategoryRuleSummary {
+	if sub == nil || len(rules) == 0 {
+		return nil
+	}
+	cat := strings.TrimSpace(sub.MediaCategory)
+	if cat == "" {
+		return nil
+	}
+	subType := normalizeMediaType(sub.Type)
+	for i := range rules {
+		r := rules[i]
+		if r.Enabled != nil && !*r.Enabled {
+			continue
+		}
+		rt := normalizeMediaType(nonEmptyOr(r.Type, r.MediaType))
+		if rt != "" && subType != "" && rt != subType {
+			continue
+		}
+		cats := r.Categories
+		if len(cats) == 0 && strings.TrimSpace(r.Category) != "" {
+			cats = webui.SplitCSV(r.Category)
+		}
+		for _, c := range cats {
+			if strings.EqualFold(strings.TrimSpace(c), cat) {
+				matched := r
+				return &matched
+			}
+		}
+	}
+	return nil
+}
+
+// resolveEffectiveSitePool 计算单条订阅的有效站点池上限（返回 nil 表示不限制，走标准三梯队）。
+// 当 OrigSites 恰好等于 Tier1IDs（例如接管前曾被锁定到观众站，或插件状态重置后重启）时，
+// 不将其误判为「永久只限观众站」，而是回退读取分类默认规则 Sites，否则视为不限制上限，避免锁死自动升级与老资源放开。
+func resolveEffectiveSitePool(origSites []int64, catRule *SubscribeCategoryRuleSummary, tiers *TierResolution, respectPool bool) []int64 {
+	if !respectPool || tiers == nil {
+		return nil
+	}
+	if len(origSites) > 0 && !sameInt64Set(origSites, tiers.Tier1IDs) {
+		return append([]int64(nil), origSites...)
+	}
+	if catRule != nil && len(catRule.Sites) > 0 && !sameInt64Set(catRule.Sites, tiers.Tier1IDs) {
+		return append([]int64(nil), catRule.Sites...)
+	}
+	return nil
+}
+
+func resolveTargetSitesWithPool(tier TierLevel, effPool []int64, tiers *TierResolution) []int64 {
+	if len(effPool) == 0 {
+		return tiers.TargetSitesForTier(tier)
+	}
+	poolT1 := intersectSiteIDs(tiers.Tier1IDs, effPool)
+	if len(poolT1) == 0 {
+		// 有效站点池本身不包含 Tier 1（如用户显式排除观众），完全保留原池
+		return append([]int64(nil), effPool...)
+	}
+	switch tier {
+	case Tier1:
+		return poolT1
+	case Tier2:
+		t2 := intersectSiteIDs(tiers.Tier2Set, effPool)
+		if len(t2) == 0 {
+			return append([]int64(nil), effPool...)
+		}
+		return t2
+	default:
+		return append([]int64(nil), effPool...)
+	}
+}
+
+func intersectSiteIDs(ordered []int64, allowed []int64) []int64 {
+	allowSet := int64SliceToSet(allowed)
+	out := make([]int64, 0, len(ordered))
+	for _, id := range ordered {
+		if allowSet[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func int64SliceToSet(ids []int64) map[int64]bool {
+	m := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
 }
 
 func shouldRelaxOldMinSeeders(dec *DecisionSummary, appliedAtUnix int64, minRounds int) bool {
@@ -1291,21 +1453,26 @@ func isMinSeedersReject(c DecisionCandidate) bool {
 }
 
 func shouldColdProbe(sub *SubscribeRecord, meta *MediaMeta, rec *RouteRecord, cfg Config, now time.Time) bool {
-	if rec.LastColdProbeAt > 0 && now.Unix()-rec.LastColdProbeAt < int64(cfg.ColdProbeCooldownHours)*3600 {
+	// 每个新订阅仅在创建后 24 小时内最多冷启动探测 1 次，避免长期未出片源的待映电影反复空扫触发站点熔断；
+	// 后续全部依赖每 20 分钟一次的 6 站首页最新流 O(6) 捕获。
+	if rec.LastColdProbeAt > 0 {
 		return false
 	}
-	// 已有入库集数的连载剧交由 6 站最新流自动捕获新集，避免关键词探测反复翻出老合集包
+	createdUnix := parseSubscribeCreatedUnix(sub.Date)
+	if createdUnix <= 0 || now.Unix()-createdUnix > 24*3600 {
+		return false
+	}
 	if normalizeMediaType(sub.Type) == "电视剧" && len(sub.CompletedEpisodes) > 0 {
 		return false
 	}
 	today := now.Format("2006-01-02")
 	if normalizeMediaType(sub.Type) == "电影" {
-		if meta != nil && meta.ReleaseDate != "" && meta.ReleaseDate > today {
+		if meta != nil && meta.ReleaseDate != "" && len(strings.TrimSpace(meta.ReleaseDate)) >= 10 && meta.ReleaseDate > today {
 			return false // 尚未上映不探测
 		}
 		return true
 	}
-	if meta != nil && meta.FirstAirDate != "" && meta.FirstAirDate > today {
+	if meta != nil && meta.FirstAirDate != "" && len(strings.TrimSpace(meta.FirstAirDate)) >= 10 && meta.FirstAirDate > today {
 		return false // 尚未开播不探测
 	}
 	return true
@@ -1550,14 +1717,10 @@ func extractYearStr(raw string) string {
 }
 
 func parseFlexDate(raw string) (time.Time, bool) {
+	// 仅解析完整的 YYYY-MM-DD 精确日期，避免将仅 4 位年份（如 "2026"）误当成当年 1 月 1 日导致新片被误判老电影
 	s := strings.TrimSpace(raw)
 	if len(s) >= 10 {
 		if t, err := time.Parse("2006-01-02", s[:10]); err == nil {
-			return t, true
-		}
-	}
-	if len(s) == 4 {
-		if t, err := time.Parse("2006", s); err == nil {
 			return t, true
 		}
 	}

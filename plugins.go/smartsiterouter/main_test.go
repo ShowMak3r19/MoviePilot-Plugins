@@ -54,6 +54,7 @@ type mockHostAPI struct {
 	keywordCalls   map[int64]int
 	globalGroups   []string
 	profiles       []FilterProfileSummary
+	catRules       []SubscribeCategoryRuleSummary
 	decisions      map[int64]*DecisionSummary
 	pkHandler      func(profileName string, cands []RuleTestCandidate) []RuleTestResult
 
@@ -182,6 +183,10 @@ func (m *mockHostAPI) GetFilterProfiles(_ context.Context) ([]FilterProfileSumma
 	return append([]FilterProfileSummary(nil), m.profiles...), nil
 }
 
+func (m *mockHostAPI) GetSubscribeCategoryRules(_ context.Context) ([]SubscribeCategoryRuleSummary, error) {
+	return append([]SubscribeCategoryRuleSummary(nil), m.catRules...), nil
+}
+
 func (m *mockHostAPI) EvaluateRulePK(_ context.Context, profileName string, cands []RuleTestCandidate) ([]RuleTestResult, error) {
 	if m.pkHandler != nil {
 		return m.pkHandler(profileName, cands), nil
@@ -268,6 +273,8 @@ func TestChasingStrictTwoStageAndShrinkBack(t *testing.T) {
 	}
 
 	p := newTestPlugin(mock, t0, false)
+	p.cfg.Tier1WaitHours = 4
+	p.cfg.Tier2WaitHours = 6
 	ctx := context.Background()
 
 	// 1. 尚无任何他站合规资源 → 收紧至 Tier 1 (观众 id=9)，不启动倒计时
@@ -380,6 +387,8 @@ func TestOldMediaMinSeedersPreFilterAndAutoRelax(t *testing.T) {
 	}
 
 	p := newTestPlugin(mock, t0, false)
+	p.cfg.Tier1WaitHours = 4
+	p.cfg.Tier2WaitHours = 6
 	ctx := context.Background()
 
 	// 1. 首次巡检：判为老电影 → 放开全站 [] 并叠加「老资源最低做种」前置规则
@@ -700,8 +709,8 @@ func TestDryRunAuditDeduplication(t *testing.T) {
 		t.Fatalf("tick4 countdown tick must not add audit entry, got %d", got)
 	}
 
-	// 5. 满 4 小时拟升 Tier 2：梯队实质变化 → 新增第 3 条记录
-	p.nowFunc = func() time.Time { return tSight.Add(4*time.Hour + 5*time.Minute) }
+	// 5. 满 2 小时拟升 Tier 2：梯队实质变化 → 新增第 3 条记录
+	p.nowFunc = func() time.Time { return tSight.Add(2*time.Hour + 5*time.Minute) }
 	if _, err := p.RunTick(ctx, false); err != nil {
 		t.Fatalf("tick5 failed: %v", err)
 	}
@@ -725,7 +734,7 @@ func TestRunTickSkipsUnhealthySitesInColdProbe(t *testing.T) {
 	// 彩虹岛(4)首页正常，但在首条冷启动探测时突发超时，后续同轮冷启动也必须跳过它
 	mock.keywordErrors[4] = errors.New("timeout")
 
-	// 两条待冷启动追新订阅（均无已入库集）
+	// 两条新建 24h 内的待冷启动追新订阅（均无已入库集）
 	for _, id := range []int64{901, 902} {
 		mock.subs[id] = &SubscribeRecord{
 			ID:            id,
@@ -736,6 +745,7 @@ func TestRunTickSkipsUnhealthySitesInColdProbe(t *testing.T) {
 			TotalEpisode:  12,
 			LackEpisode:   12,
 			State:         "R",
+			Date:          t0.Add(-2 * time.Hour).Format("2006-01-02 15:04:05"),
 			MediaCategory: "欧美剧",
 			Sites:         []int64{9},
 		}
@@ -792,5 +802,205 @@ func TestBuildCronJobsAvoidsTopOfHour(t *testing.T) {
 		if jobs[0].Expr != tc.want {
 			t.Fatalf("interval=%d expected expr %q, got %q", tc.interval, tc.want, jobs[0].Expr)
 		}
+	}
+}
+
+func TestYearOnlyReleaseDateNotMisclassifiedAsOldMovie(t *testing.T) {
+	now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	cfg := DefaultConfig() // OldMovieDays = 365
+
+	// 1. 仅 4 位年份 "2026"（豆瓣无精确日期）不得解析为 2026-01-01 误判老电影
+	sub2026 := &SubscribeRecord{ID: 1271, Name: "凝脂手", Year: "2026", Type: "电影"}
+	meta2026 := &MediaMeta{Type: "电影", Title: "凝脂手", ReleaseDate: "2026"}
+	if mode, reason := ClassifySubscribeMode(sub2026, meta2026, cfg, now); mode != ModeChasing {
+		t.Fatalf("2026 year-only movie must be chasing, got %s (%s)", mode, reason)
+	}
+
+	// 2. 2026 年上半年上映（距今 300 天 < 365 天）院线片仍应保持 chasing，避免蓝光首发被 min_seeders 拦截
+	subEarly2026 := &SubscribeRecord{ID: 504, Name: "夜王", Year: "2026", Type: "电影"}
+	metaEarly2026 := &MediaMeta{Type: "电影", Title: "夜王", ReleaseDate: "2026-02-14"}
+	if mode, reason := ClassifySubscribeMode(subEarly2026, metaEarly2026, cfg, now); mode != ModeChasing {
+		t.Fatalf("movie released 309d ago (<365d) must stay chasing, got %s (%s)", mode, reason)
+	}
+
+	// 3. 上映超 365 天（2025-10-01）电影才判老电影
+	subOld := &SubscribeRecord{ID: 610, Name: "东京出租车", Year: "2025", Type: "电影"}
+	metaOld := &MediaMeta{Type: "电影", Title: "东京出租车", ReleaseDate: "2025-10-01"}
+	if mode, reason := ClassifySubscribeMode(subOld, metaOld, cfg, now); mode != ModeOld {
+		t.Fatalf("movie released >365d ago should be old, got %s (%s)", mode, reason)
+	}
+}
+
+func TestColdProbeOnlyRunsOnceWithin24hOfCreation(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	unrelated := []TorrentResource{{Title: "Unrelated 2026 1080p", Seeders: 10}}
+	for _, sid := range []int64{4, 3, 12, 2, 10, 8} {
+		mock.feeds[sid] = unrelated
+	}
+	// 老待映电影订阅（建订已 5 天）：不得触发冷启动探测
+	mock.subs[1047] = &SubscribeRecord{
+		ID: 1047, Name: "复仇者联盟5", Type: "电影", State: "R", MediaCategory: "外语电影",
+		Date: t0.Add(-5 * 24 * time.Hour).Format("2006-01-02 15:04:05"), Sites: []int64{9},
+	}
+	mock.metas[1047] = &MediaMeta{Type: "电影", Title: "复仇者联盟5", ReleaseDate: "2026-12-15"}
+
+	// 新建 1 小时内的电影订阅：只应冷探 1 次，之后再跑绝不复探
+	mock.subs[1680] = &SubscribeRecord{
+		ID: 1680, Name: "今日新片", Type: "电影", State: "R", MediaCategory: "外语电影",
+		Date: t0.Add(-1 * time.Hour).Format("2006-01-02 15:04:05"), Sites: []int64{9},
+	}
+	mock.metas[1680] = &MediaMeta{Type: "电影", Title: "今日新片", ReleaseDate: "2026-12-19"}
+
+	p := newTestPlugin(mock, t0, true)
+	ctx := context.Background()
+
+	st1, err := p.RunTick(ctx, true)
+	if err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	if st1.ColdProbes != 1 {
+		t.Fatalf("expected only new sub (1680) cold probed once, got %d", st1.ColdProbes)
+	}
+
+	// 4 小时后再跑：新订已探过一次，老订超 24h，必须 0 冷探
+	p.nowFunc = func() time.Time { return t0.Add(4 * time.Hour) }
+	st2, err := p.RunTick(ctx, true)
+	if err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if st2.ColdProbes != 0 {
+		t.Fatalf("second tick must run 0 cold probes, got %d", st2.ColdProbes)
+	}
+}
+
+func TestSubscribeCategoryRulesMergedIntoFilter(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.catRules = []SubscribeCategoryRuleSummary{
+		{
+			Type:       "电视剧",
+			Categories: []string{"国产剧"},
+			Resolution: "4K|2160p|x2160",
+			Exclude:    `(?i)\b(?:HDR|DV|HQ)\b`,
+		},
+	}
+	mock.subs[1625] = &SubscribeRecord{
+		ID: 1625, Name: "火场追凶", Type: "电视剧", Season: intPtr(1), TotalEpisode: 99, LackEpisode: 85,
+		State: "R", MediaCategory: "国产剧", Sites: []int64{9}, CompletedEpisodes: []int{1, 2, 3, 4},
+	}
+	mock.metas[1625] = &MediaMeta{Type: "电视剧", Title: "火场追凶", OriginalTitle: "Fire Investigator", Status: "Returning Series"}
+	// 1080p 与 2160p HDR 都被 SubscribeCategoryRules 排除，不得启动倒计时
+	mock.feeds[3] = []TorrentResource{
+		{SiteID: 3, Title: "Fire Investigator S01E15 2026 1080p WEB-DL H264 中字", Seeders: 20},
+		{SiteID: 3, Title: "Fire Investigator S01E15 2026 2160p WEB-DL HDR H265 中字", Seeders: 20},
+	}
+
+	p := newTestPlugin(mock, t0, false)
+	ctx := context.Background()
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	rec, _ := p.store.GetRoute(ctx, 1625)
+	if len(rec.Watches) != 0 {
+		t.Fatalf("category-rule rejected torrents must not start watch, got %+v", rec.Watches)
+	}
+
+	// 出现满足 4K 且非 HDR 的合规种后才启动倒计时
+	mock.feeds[3] = append(mock.feeds[3], TorrentResource{
+		SiteID: 3, Title: "Fire Investigator S01E15 2026 2160p WEB-DL H265 AAC 中字", Seeders: 15,
+	})
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	rec, _ = p.store.GetRoute(ctx, 1625)
+	if _, ok := rec.Watches["E15"]; !ok {
+		t.Fatalf("valid 4K SDR torrent should start E15 watch, got %+v", rec.Watches)
+	}
+}
+
+func TestRespectOrigSitePoolAnimeAndVariety(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	// 日番：原站点池 [9(观众), 8(青蛙)]，不含 Tier 2 站点
+	mock.subs[1591] = &SubscribeRecord{
+		ID: 1591, Name: "药屋少女的呢喃", Type: "电视剧", Season: intPtr(2), TotalEpisode: 24, LackEpisode: 20,
+		State: "R", MediaCategory: "日番", Sites: []int64{9, 8}, CompletedEpisodes: []int{1, 2, 3, 4},
+	}
+	mock.metas[1591] = &MediaMeta{Type: "电视剧", Title: "药屋少女的呢喃", Status: "Returning Series"}
+	// 综艺：原站点池 [9(观众), 12(憨憨)]，仅含 Tier 1 + Tier 2(憨憨)
+	mock.subs[1642] = &SubscribeRecord{
+		ID: 1642, Name: "宇宙闪烁请注意", Type: "电视剧", Season: intPtr(2), TotalEpisode: 12, LackEpisode: 5,
+		State: "R", MediaCategory: "综艺", Sites: []int64{9, 12}, CompletedEpisodes: []int{1, 2, 3},
+	}
+	mock.metas[1642] = &MediaMeta{Type: "电视剧", Title: "宇宙闪烁请注意", Status: "Returning Series"}
+
+	p := newTestPlugin(mock, t0, false) // Default Tier1=2h, Tier2=4h, RespectOrigSitePool=true
+	ctx := context.Background()
+
+	// 1. 初始全部先锁 Tier 1 [9]
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	if !sameInt64Set(mock.subs[1591].Sites, []int64{9}) || !sameInt64Set(mock.subs[1642].Sites, []int64{9}) {
+		t.Fatalf("both should start at Tier1 [9], got anime=%v variety=%v", mock.subs[1591].Sites, mock.subs[1642].Sites)
+	}
+
+	// 2. 馒头(2)发了日番（不在日番原池 [9,8] 内）→ 忽略；青蛙(8)发了日番 E05 → 启动时钟；憨憨(12)发了综艺 E04 → 启动时钟
+	mock.feeds[2] = []TorrentResource{{SiteID: 2, Title: "药屋少女的呢喃 S02E06 1080p 中字", Seeders: 20}}
+	mock.feeds[8] = []TorrentResource{{SiteID: 8, Title: "药屋少女的呢喃 S02E05 1080p 中字", Seeders: 12}}
+	mock.feeds[12] = []TorrentResource{{SiteID: 12, Title: "宇宙闪烁请注意 S02E04 2160p 中字", Seeders: 15}}
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	animeRec, _ := p.store.GetRoute(ctx, 1591)
+	if _, hasE06 := animeRec.Watches["E06"]; hasE06 {
+		t.Fatalf("M-Team(2) outside orig pool [9,8] must not create E06 watch")
+	}
+	if _, hasE05 := animeRec.Watches["E05"]; !hasE05 {
+		t.Fatalf("Qingwa(8) inside orig pool [9,8] must create E05 watch")
+	}
+
+	// 3. 满 2 小时（2h05m）：
+	//    - 日番因原池无 Tier2，直接放开回原池 [9, 8]（绝不塞天空/彩虹岛/馒头）
+	//    - 综艺放开回原池上限 [9, 12]（绝不塞天空/彩虹岛）
+	p.nowFunc = func() time.Time { return t0.Add(2*time.Hour + 5*time.Minute) }
+	if _, err := p.RunTick(ctx, false); err != nil {
+		t.Fatalf("tick3 failed: %v", err)
+	}
+	if !sameInt64Set(mock.subs[1591].Sites, []int64{9, 8}) {
+		t.Fatalf("anime after 2h should open back to orig pool [9,8], got %v", mock.subs[1591].Sites)
+	}
+	if !sameInt64Set(mock.subs[1642].Sites, []int64{9, 12}) {
+		t.Fatalf("variety after 2h should open back to orig pool [9,12], got %v", mock.subs[1642].Sites)
+	}
+}
+
+func TestTier1OnlyOrigSitesFallsBackToCategoryRulePool(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	mock.catRules = []SubscribeCategoryRuleSummary{
+		{Type: "电视剧", Categories: []string{"日番"}, Sites: []int64{9, 8}},
+		{Type: "电视剧", Categories: []string{"综艺"}, Sites: []int64{9, 12}},
+	}
+	// 状态重置或手工仅勾选观众 [9] 的日番，应通过 SubscribeCategoryRules 恢复上限 [9, 8] 而不被永久锁死
+	mock.subs[1636] = &SubscribeRecord{
+		ID: 1636, Name: "重置恢复测试番", Type: "电视剧", Season: intPtr(1), TotalEpisode: 12, LackEpisode: 10,
+		State: "R", MediaCategory: "日番", Sites: []int64{9}, CompletedEpisodes: []int{1, 2},
+	}
+	mock.metas[1636] = &MediaMeta{Type: "电视剧", Title: "重置恢复测试番", Status: "Returning Series"}
+	mock.feeds[8] = []TorrentResource{{SiteID: 8, Title: "重置恢复测试番 S01E03 1080p 中字", Seeders: 10}}
+
+	p := newTestPlugin(mock, t0, false)
+	ctx := context.Background()
+	if _, err := p.RunTick(ctx, true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	p.nowFunc = func() time.Time { return t0.Add(2*time.Hour + 5*time.Minute) }
+	if _, err := p.RunTick(ctx, false); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if !sameInt64Set(mock.subs[1636].Sites, []int64{9, 8}) {
+		t.Fatalf("anime with [9] orig sites should recover catRule pool [9,8] after 2h, got %v", mock.subs[1636].Sites)
 	}
 }

@@ -21,6 +21,7 @@ type Config struct {
 	Tier1WaitHours         float64 `json:"tier1_wait_hours"`
 	Tier2WaitHours         float64 `json:"tier2_wait_hours"`
 	StrictTwoStage         bool    `json:"strict_two_stage"`
+	RespectOrigSitePool    bool    `json:"respect_orig_site_pool"`
 	UseTorrentPubDate      bool    `json:"use_torrent_pubdate"`
 	MinTier1GraceMinutes   int     `json:"min_tier1_grace_minutes"`
 	MaxChasingTorrentDays  int     `json:"max_chasing_torrent_days"`
@@ -55,21 +56,22 @@ func DefaultConfig() Config {
 		NotifyInDryRun:         false,
 		Tier1Sites:             "audiences.me",
 		Tier2Sites:             "hhanclub.net,hhanclub.top,ptchdbits.co,hdsky.me",
-		Tier1WaitHours:         4,
-		Tier2WaitHours:         6,
+		Tier1WaitHours:         2,
+		Tier2WaitHours:         4,
 		StrictTwoStage:         true,
+		RespectOrigSitePool:    true,
 		UseTorrentPubDate:      true,
 		MinTier1GraceMinutes:   defaultGraceMins,
 		MaxChasingTorrentDays:  14,
 		OldTVDays:              90,
-		OldMovieDays:           180,
+		OldMovieDays:           365,
 		ManageBestVersion:      false,
 		OldMinSeedersProfile:   "老资源最低做种",
 		OldEmptyRoundsFallback: 2,
 		ScanIntervalMinutes:    20,
 		NewSubWatchInterval:    10,
 		ColdProbeMaxPerRun:     3,
-		ColdProbeCooldownHours: 3,
+		ColdProbeCooldownHours: 24,
 		TriggerSearchOnUpgrade: true,
 		MPAPIURL:               defaultMPAPIURL,
 	}
@@ -112,6 +114,9 @@ func ParseConfig(base Config, raw map[string]any) Config {
 	}
 	if _, ok := raw["strict_two_stage"]; ok {
 		cfg.StrictTwoStage = webui.AsBool(raw, "strict_two_stage", cfg.StrictTwoStage)
+	}
+	if _, ok := raw["respect_orig_site_pool"]; ok {
+		cfg.RespectOrigSitePool = webui.AsBool(raw, "respect_orig_site_pool", cfg.RespectOrigSitePool)
 	}
 	if _, ok := raw["use_torrent_pubdate"]; ok {
 		cfg.UseTorrentPubDate = webui.AsBool(raw, "use_torrent_pubdate", cfg.UseTorrentPubDate)
@@ -219,6 +224,7 @@ func (c Config) ToMap() map[string]any {
 		"tier1_wait_hours":          c.Tier1WaitHours,
 		"tier2_wait_hours":          c.Tier2WaitHours,
 		"strict_two_stage":          c.StrictTwoStage,
+		"respect_orig_site_pool":    c.RespectOrigSitePool,
 		"use_torrent_pubdate":       c.UseTorrentPubDate,
 		"min_tier1_grace_minutes":   c.MinTier1GraceMinutes,
 		"max_chasing_torrent_days":  c.MaxChasingTorrentDays,
