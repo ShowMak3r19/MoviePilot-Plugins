@@ -1009,7 +1009,7 @@ func TestChasingPKVerificationNotBlockedByOldMinSeedersPreFilter(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
 	mock := newMockHostAPI()
 	// 模拟 MP-Go ruletest/pk 全局串联「老资源最低做种」(seeders<5 则拒绝)
-	mock.pkEval = func(profileName string, cands []RuleTestCandidate) []RuleTestResult {
+	mock.pkHandler = func(profileName string, cands []RuleTestCandidate) []RuleTestResult {
 		out := make([]RuleTestResult, len(cands))
 		for i, c := range cands {
 			if c.Seeders < 5 {
