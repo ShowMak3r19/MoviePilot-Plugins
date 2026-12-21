@@ -44,8 +44,11 @@ type MPClient struct {
 	httpCli *http.Client
 	getCfg  func() Config
 
-	mu        sync.RWMutex
-	metaCache map[string]cachedMeta
+	mu              sync.RWMutex
+	metaCache       map[string]cachedMeta
+	lastRESTChecked bool
+	lastRESTOK      bool
+	lastRESTErr     string
 }
 
 type cachedMeta struct {
@@ -75,17 +78,43 @@ func (c *MPClient) hostClient() *pluginsdk.HostClient {
 	return h
 }
 
-func (c *MPClient) apiBaseAndToken() (string, string) {
+func (c *MPClient) apiBaseAndTokenInfo() (base, token, source string) {
 	cfg := c.getCfg()
-	base := strings.TrimRight(nonEmptyOr(cfg.MPAPIURL, defaultMPAPIURL), "/")
-	token := strings.TrimSpace(cfg.MPAPIToken)
-	if token == "" {
-		token = strings.TrimSpace(os.Getenv("API_TOKEN"))
+	base = strings.TrimRight(nonEmptyOr(cfg.MPAPIURL, defaultMPAPIURL), "/")
+	if tok := strings.TrimSpace(cfg.MPAPIToken); tok != "" {
+		return base, tok, "手动配置"
 	}
-	if token == "" {
-		token = readEnvFileKey("/config/app.env", "API_TOKEN")
+	if tok := strings.TrimSpace(os.Getenv("API_TOKEN")); tok != "" {
+		return base, tok, "容器环境变量"
 	}
+	if tok := readEnvFileKey("/config/app.env", "API_TOKEN"); tok != "" {
+		return base, tok, "/config/app.env"
+	}
+	return base, "", "未检测到"
+}
+
+func (c *MPClient) apiBaseAndToken() (string, string) {
+	base, token, _ := c.apiBaseAndTokenInfo()
 	return base, token
+}
+
+func (c *MPClient) setLastRESTStatus(ok bool, errMsg string) {
+	c.mu.Lock()
+	c.lastRESTChecked = true
+	c.lastRESTOK = ok
+	c.lastRESTErr = strings.TrimSpace(errMsg)
+	c.mu.Unlock()
+}
+
+// ConnectionSummary 返回当前本机 MP REST 接口探测与凭据来源摘要。
+func (c *MPClient) ConnectionSummary() (base, tokenSource string, checked, ok bool, errMsg string) {
+	base, _, tokenSource = c.apiBaseAndTokenInfo()
+	c.mu.RLock()
+	checked = c.lastRESTChecked
+	ok = c.lastRESTOK
+	errMsg = c.lastRESTErr
+	c.mu.RUnlock()
+	return base, tokenSource, checked, ok, errMsg
 }
 
 func (c *MPClient) doMP(ctx context.Context, method, path string, body any) ([]byte, int, error) {
@@ -126,14 +155,21 @@ func (c *MPClient) ListSites(ctx context.Context) ([]SiteInfo, error) {
 	if err == nil && code == http.StatusOK {
 		var list []SiteInfo
 		if json.Unmarshal(raw, &list) == nil && list != nil {
+			c.setLastRESTStatus(true, "")
 			return list, nil
 		}
 		var env struct {
 			Data []SiteInfo `json:"data"`
 		}
 		if json.Unmarshal(raw, &env) == nil && env.Data != nil {
+			c.setLastRESTStatus(true, "")
 			return env.Data, nil
 		}
+	}
+	if err != nil {
+		c.setLastRESTStatus(false, err.Error())
+	} else {
+		c.setLastRESTStatus(false, fmt.Sprintf("HTTP %d", code))
 	}
 	if h := c.hostClient(); h != nil {
 		items, herr := h.ListSites(ctx)
@@ -456,10 +492,20 @@ func (c *MPClient) FetchMediaMeta(ctx context.Context, sub *SubscribeRecord) (*M
 	var meta *MediaMeta
 	var err error
 	if sub.TMDBID > 0 {
-		if mt == "电视剧" {
-			meta, err = c.fetchTMDBTV(ctx, sub.TMDBID, seasonNum)
-		} else {
-			meta, err = c.fetchTMDBMovie(ctx, sub.TMDBID)
+		// 优先复用 MP 本机媒体详情接口（共享宿主 TMDB Key、反代域名、代理与缓存）
+		if mpMeta, mperr := c.fetchMediaFromMP(ctx, sub.TMDBID, mt, seasonNum); mperr == nil && mpMeta != nil {
+			meta = mpMeta
+			// 已完结剧集需精确末集日期判定是否超阈值，静默尝试补齐季/末集播出日
+			if mt == "电视剧" && isEndedMediaStatus(meta.Status) && meta.SeasonLastAirDate == "" && meta.LastAirDate == "" {
+				c.enrichEndedTVAirDates(ctx, meta, sub.TMDBID, seasonNum)
+			}
+		}
+		if meta == nil {
+			if mt == "电视剧" {
+				meta, err = c.fetchTMDBTV(ctx, sub.TMDBID, seasonNum)
+			} else {
+				meta, err = c.fetchTMDBMovie(ctx, sub.TMDBID)
+			}
 		}
 		if (err != nil || meta == nil) && c.hostClient() != nil {
 			apiType := "movie"
@@ -495,6 +541,132 @@ func (c *MPClient) FetchMediaMeta(ctx context.Context, sub *SubscribeRecord) (*M
 		return &cp, nil
 	}
 	return nil, err
+}
+
+func isEndedMediaStatus(status string) bool {
+	st := strings.ToLower(strings.TrimSpace(status))
+	return st == "ended" || st == "canceled" || st == "cancelled"
+}
+
+func (c *MPClient) fetchMediaFromMP(ctx context.Context, tmdbID int, mt string, seasonNum int) (*MediaMeta, error) {
+	path := fmt.Sprintf("/api/v1/media/tmdb:%d?type_name=%s", tmdbID, url.QueryEscape(mt))
+	raw, code, err := c.doMP(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("GET %s 返回 HTTP %d", path, code)
+	}
+	var payload struct {
+		TMDBID           int            `json:"tmdb_id"`
+		IMDBID           string         `json:"imdb_id"`
+		Title            string         `json:"title"`
+		EnTitle          string         `json:"en_title"`
+		OriginalTitle    string         `json:"original_title"`
+		OriginalLanguage string         `json:"original_language"`
+		Year             string         `json:"year"`
+		ReleaseDate      string         `json:"release_date"`
+		Extra            map[string]any `json:"extra"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	if payload.TMDBID <= 0 && strings.TrimSpace(payload.Title) == "" {
+		return nil, fmt.Errorf("MP 媒体详情为空 (tmdb:%d)", tmdbID)
+	}
+
+	var aliases []string
+	if s := strings.TrimSpace(payload.EnTitle); s != "" {
+		aliases = append(aliases, s)
+	}
+	var status string
+	var seasonAirDateFallback string
+	if payload.Extra != nil {
+		status = strings.TrimSpace(webui.AsString(payload.Extra, "status", ""))
+		if rawNames, ok := payload.Extra["names"]; ok {
+			if list, ok2 := rawNames.([]any); ok2 {
+				for _, item := range list {
+					if s := strings.TrimSpace(fmt.Sprint(item)); s != "" && s != "<nil>" {
+						aliases = append(aliases, s)
+					}
+				}
+			}
+		}
+		if rawDates, ok := payload.Extra["seasons_air_dates"]; ok {
+			if dm, ok2 := rawDates.(map[string]any); ok2 {
+				if seasonNum > 0 {
+					if v, exists := dm[fmt.Sprintf("%d", seasonNum)]; exists {
+						seasonAirDateFallback = strings.TrimSpace(fmt.Sprint(v))
+					}
+				}
+				if seasonAirDateFallback == "" {
+					for k, v := range dm {
+						if k == "0" {
+							continue
+						}
+						d := strings.TrimSpace(fmt.Sprint(v))
+						if d != "" && d != "<nil>" && d > seasonAirDateFallback {
+							seasonAirDateFallback = d
+						}
+					}
+				}
+			}
+		}
+	}
+
+	meta := &MediaMeta{
+		Type:             mt,
+		TMDBID:           payload.TMDBID,
+		IMDBID:           strings.TrimSpace(payload.IMDBID),
+		Title:            strings.TrimSpace(payload.Title),
+		OriginalTitle:    strings.TrimSpace(payload.OriginalTitle),
+		OriginalLanguage: strings.TrimSpace(payload.OriginalLanguage),
+		Aliases:          dedupeStrings(aliases),
+		Year:             nonEmptyOr(strings.TrimSpace(payload.Year), extractYearStr(payload.ReleaseDate)),
+		Status:           status,
+		FetchedAt:        time.Now().Unix(),
+	}
+	if meta.TMDBID == 0 {
+		meta.TMDBID = tmdbID
+	}
+	rel := strings.TrimSpace(payload.ReleaseDate)
+	if mt == "电视剧" {
+		meta.FirstAirDate = rel
+		// 若为已完结剧集且该季首播日已超过 2 年，可直接作为兜底末播参考日，无需再额外直连 TMDB
+		if isEndedMediaStatus(status) && seasonAirDateFallback != "" {
+			if dt, ok := parseFlexDate(seasonAirDateFallback); ok && time.Since(dt) > 730*24*time.Hour {
+				meta.LastAirDate = seasonAirDateFallback
+			}
+		}
+	} else {
+		meta.ReleaseDate = rel
+	}
+	return meta, nil
+}
+
+// enrichEndedTVAirDates 仅对已完结且缺少精确末集日期的剧集静默补充 TMDB 末播日期，失败不影响主流程。
+func (c *MPClient) enrichEndedTVAirDates(ctx context.Context, meta *MediaMeta, tmdbID, seasonNum int) {
+	if meta == nil || tmdbID <= 0 {
+		return
+	}
+	subCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	detail, err := c.fetchTMDBTV(subCtx, tmdbID, seasonNum)
+	if err != nil || detail == nil {
+		return
+	}
+	if detail.LastAirDate != "" {
+		meta.LastAirDate = detail.LastAirDate
+	}
+	if detail.NextAirDate != "" {
+		meta.NextAirDate = detail.NextAirDate
+	}
+	if detail.SeasonLastAirDate != "" {
+		meta.SeasonLastAirDate = detail.SeasonLastAirDate
+	}
+	if detail.SeasonAiredCount > 0 {
+		meta.SeasonAiredCount = detail.SeasonAiredCount
+	}
 }
 
 func (c *MPClient) fetchTMDBMovie(ctx context.Context, tmdbID int) (*MediaMeta, error) {

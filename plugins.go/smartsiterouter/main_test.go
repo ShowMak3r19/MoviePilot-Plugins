@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -1140,5 +1142,211 @@ func TestRunTickDegradesGracefullyWhenSiteStatisticFails(t *testing.T) {
 	}
 	if mock.feedCalls[4] != 1 || stats.FeedTorrents != 1 {
 		t.Fatalf("expected normal scan when site/statistic fails, feedCalls=%+v torrents=%d", mock.feedCalls, stats.FeedTorrents)
+	}
+}
+
+func TestUISchemaSiteMultiselectAndHiddenTMDBFields(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 12, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	// 增加一个停用站点，验证勾选列表仅展示启用站点
+	mock.sites = append(mock.sites, SiteInfo{ID: 99, Name: "停用站", Domain: "disabled.example", IsActive: false, Pri: 99})
+	p := newTestPlugin(mock, t0, true)
+
+	schema, err := p.UISchema(context.Background())
+	if err != nil {
+		t.Fatalf("UISchema failed: %v", err)
+	}
+	var cfgTab *pluginsdk.UITab
+	for i := range schema.Tabs {
+		if schema.Tabs[i].ID == "config_tab" {
+			cfgTab = &schema.Tabs[i]
+			break
+		}
+	}
+	if cfgTab == nil {
+		t.Fatalf("config_tab missing")
+	}
+
+	fieldMap := map[string]pluginsdk.UIFormField{}
+	secIDs := map[string]bool{}
+	for _, sec := range cfgTab.Sections {
+		secIDs[sec.ID] = true
+		for _, f := range sec.Fields {
+			fieldMap[f.Key] = f
+		}
+	}
+
+	for _, key := range []string{"tier1_sites", "tier2_sites"} {
+		f, ok := fieldMap[key]
+		if !ok {
+			t.Fatalf("field %s missing", key)
+		}
+		if f.Type != "multiselect" {
+			t.Fatalf("field %s expected type=multiselect, got %s", key, f.Type)
+		}
+		if len(f.Options) != 7 {
+			t.Fatalf("field %s expected 7 active site options, got %d (%+v)", key, len(f.Options), f.Options)
+		}
+		if f.Options[0].Value != "audiences.me" || !strings.Contains(f.Options[0].Label, "观众") {
+			t.Fatalf("unexpected first site option: %+v", f.Options[0])
+		}
+	}
+
+	if _, exists := fieldMap["tmdb_api_domain"]; exists {
+		t.Fatalf("tmdb_api_domain must not be exposed in UI form")
+	}
+	if _, exists := fieldMap["tmdb_api_key"]; exists {
+		t.Fatalf("tmdb_api_key must not be exposed in UI form")
+	}
+	if !secIDs["sec_advanced"] {
+		t.Fatalf("sec_advanced section missing")
+	}
+
+	// 站点列表为空时，应自动降级回 text 输入框避免界面不可用
+	mock.sites = nil
+	schemaFallback, err := p.UISchema(context.Background())
+	if err != nil {
+		t.Fatalf("UISchema fallback failed: %v", err)
+	}
+	for _, tab := range schemaFallback.Tabs {
+		if tab.ID != "config_tab" {
+			continue
+		}
+		for _, sec := range tab.Sections {
+			for _, f := range sec.Fields {
+				if (f.Key == "tier1_sites" || f.Key == "tier2_sites") && f.Type != "text" {
+					t.Fatalf("expected fallback type=text when sites empty, got %s for %s", f.Type, f.Key)
+				}
+			}
+		}
+	}
+}
+
+func TestParseConfigAndUIConfigMapSitesArrayCompat(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 12, 0, 0, 0, time.Local)
+	mock := newMockHostAPI()
+	p := newTestPlugin(mock, t0, true)
+
+	// 1. 历史配置含旧别名 hhanclub.top 或站名/ID 时，uiConfigMap 应自动归一化为标准启用站点域名数组
+	p.cfg.Tier1Sites = "观众"
+	p.cfg.Tier2Sites = "hhanclub.net,hhanclub.top,ptchdbits.co,3"
+	uiCfg := p.uiConfigMap(context.Background())
+	t1, ok1 := uiCfg["tier1_sites"].([]string)
+	t2, ok2 := uiCfg["tier2_sites"].([]string)
+	if !ok1 || len(t1) != 1 || t1[0] != "audiences.me" {
+		t.Fatalf("expected tier1_sites=[audiences.me], got %#v", uiCfg["tier1_sites"])
+	}
+	if !ok2 || strings.Join(t2, ",") != "ptchdbits.co,hdsky.me,hhanclub.net" {
+		t.Fatalf("expected normalized tier2_sites=[ptchdbits.co hdsky.me hhanclub.net], got %#v", uiCfg["tier2_sites"])
+	}
+
+	// 2. 前端 multiselect 提交 JSON 数组（含清空 Tier2 为 []）应被正确解析保存
+	body, _ := json.Marshal(map[string]any{
+		"tier1_sites": []string{"audiences.me", "hdsky.me", "AUDIENCES.ME"},
+		"tier2_sites": []string{},
+	})
+	resp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/config",
+		Method: http.MethodPost,
+		Body:   body,
+	})
+	var apiResp pluginsdk.APIResponse
+	if err := json.Unmarshal(resp.Body, &apiResp); err != nil || !apiResp.Success {
+		t.Fatalf("POST /config failed: status=%d err=%v body=%s", resp.StatusCode, err, string(resp.Body))
+	}
+	if p.cfg.Tier1Sites != "audiences.me,hdsky.me" {
+		t.Fatalf("expected deduped CSV tier1_sites, got %q", p.cfg.Tier1Sites)
+	}
+	if p.cfg.Tier2Sites != "" {
+		t.Fatalf("expected cleared tier2_sites=\"\", got %q", p.cfg.Tier2Sites)
+	}
+}
+
+func TestFetchMediaFromMPReusesHostMetadata(t *testing.T) {
+	mpCalls := 0
+	tmdbCalls := 0
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tmdbCalls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer tmdbSrv.Close()
+
+	mpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mpCalls++
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/media/tmdb:550":
+			_, _ = w.Write([]byte(`{
+				"tmdb_id": 550,
+				"imdb_id": "tt0137523",
+				"title": "搏击俱乐部",
+				"original_title": "Fight Club",
+				"en_title": "Fight Club",
+				"original_language": "en",
+				"year": "1999",
+				"release_date": "1999-10-15",
+				"extra": {"status": "Released", "names": ["搏击俱乐部", "Fight Club", "鬥陣俱樂部"]}
+			}`))
+		case "/api/v1/media/tmdb:2001":
+			_, _ = w.Write([]byte(`{
+				"tmdb_id": 2001,
+				"imdb_id": "tt9990001",
+				"title": "连载新剧",
+				"original_title": "Ongoing Show",
+				"year": "2026",
+				"release_date": "2026-11-01",
+				"extra": {"status": "Returning Series", "names": ["连载新剧", "Ongoing Show"], "seasons_air_dates": {"1": "2026-11-01"}}
+			}`))
+		case "/api/v1/media/tmdb:1399":
+			_, _ = w.Write([]byte(`{
+				"tmdb_id": 1399,
+				"imdb_id": "tt0944947",
+				"title": "权力的游戏",
+				"original_title": "Game of Thrones",
+				"year": "2011",
+				"release_date": "2011-04-17",
+				"extra": {"status": "Ended", "names": ["权力的游戏", "Game of Thrones"], "seasons_air_dates": {"8": "2019-04-14"}}
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mpSrv.Close()
+
+	cfg := DefaultConfig()
+	cfg.MPAPIURL = mpSrv.URL
+	cfg.MPAPIToken = "test-token"
+	cfg.TMDBAPIDomain = tmdbSrv.URL
+	cli := NewMPClient(nil, func() Config { return cfg })
+
+	// 1. 电影：直接复用 MP 媒体接口，零外部 TMDB 调用
+	mMovie, err := cli.FetchMediaMeta(context.Background(), &SubscribeRecord{Type: "电影", TMDBID: 550})
+	if err != nil || mMovie == nil {
+		t.Fatalf("fetch movie failed: %v", err)
+	}
+	if mMovie.ReleaseDate != "1999-10-15" || mMovie.IMDBID != "tt0137523" || len(mMovie.Aliases) < 3 {
+		t.Fatalf("unexpected movie meta: %+v", mMovie)
+	}
+
+	// 2. 连载剧：直接复用 MP 媒体接口，零外部 TMDB 调用
+	mOngoing, err := cli.FetchMediaMeta(context.Background(), &SubscribeRecord{Type: "电视剧", TMDBID: 2001, Season: intPtr(1)})
+	if err != nil || mOngoing == nil {
+		t.Fatalf("fetch ongoing tv failed: %v", err)
+	}
+	if mOngoing.Status != "Returning Series" {
+		t.Fatalf("unexpected ongoing tv status: %+v", mOngoing)
+	}
+
+	// 3. 历史已完结老剧（超过2年）：直接用 MP seasons_air_dates 兜底 LastAirDate，零外部 TMDB 调用
+	mOldTV, err := cli.FetchMediaMeta(context.Background(), &SubscribeRecord{Type: "电视剧", TMDBID: 1399, Season: intPtr(8)})
+	if err != nil || mOldTV == nil {
+		t.Fatalf("fetch old tv failed: %v", err)
+	}
+	if mOldTV.Status != "Ended" || mOldTV.LastAirDate != "2019-04-14" {
+		t.Fatalf("unexpected old tv meta: %+v", mOldTV)
+	}
+
+	if mpCalls != 3 || tmdbCalls != 0 {
+		t.Fatalf("expected 3 MP calls and 0 external TMDB calls, got mp=%d tmdb=%d", mpCalls, tmdbCalls)
 	}
 }

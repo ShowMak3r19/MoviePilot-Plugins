@@ -16,9 +16,15 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 	routes := p.store.ReadRoutes(ctx)
 	audit := p.store.ReadAudit(ctx)
 
-	var tiers *TierResolution
-	if sites, err := p.api.ListSites(ctx); err == nil {
+	var (
+		sites    []SiteInfo
+		tiers    *TierResolution
+		siteOpts []pluginsdk.UIOption
+	)
+	if list, err := p.api.ListSites(ctx); err == nil {
+		sites = list
 		tiers = ResolveTiers(sites, cfg)
+		siteOpts = buildSiteOptions(sites)
 	}
 
 	p.mu.RLock()
@@ -172,6 +178,53 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 		},
 	}
 
+	tier1Field := pluginsdk.UIFormField{
+		Key:     "tier1_sites",
+		Label:   "Tier 1 优先站点",
+		Type:    "text",
+		ColSpan: 2,
+		Default: "audiences.me",
+		Help:    "暂未能加载 MP 站点列表，已降级为手动输入（支持域名、站名或站点 ID，逗号分隔）",
+	}
+	tier2Field := pluginsdk.UIFormField{
+		Key:     "tier2_sites",
+		Label:   "Tier 2 次优站点",
+		Type:    "text",
+		ColSpan: 2,
+		Default: "hhanclub.net,ptchdbits.co,hdsky.me",
+		Help:    "升级至 Tier 2 时自动与 Tier 1 合并生效；其余启用站点自动归入 Tier 3 全站",
+	}
+	if len(siteOpts) > 0 {
+		tier1Field = pluginsdk.UIFormField{
+			Key:     "tier1_sites",
+			Label:   "Tier 1 优先站点（勾选）",
+			Type:    "multiselect",
+			ColSpan: 2,
+			Default: []string{"audiences.me"},
+			Options: siteOpts,
+			Help:    "已自动加载 MP 全部启用站点；追新订阅统一从此处勾选的最高优先级站点起跑（默认观众）",
+		}
+		tier2Field = pluginsdk.UIFormField{
+			Key:     "tier2_sites",
+			Label:   "Tier 2 次优站点（勾选）",
+			Type:    "multiselect",
+			ColSpan: 2,
+			Default: []string{"hhanclub.net", "ptchdbits.co", "hdsky.me"},
+			Options: siteOpts,
+			Help:    "升级至 Tier 2 时自动与 Tier 1 合并生效；未勾选的其余启用站点自动归入 Tier 3 全站（与 Tier 1 重叠时自动以 Tier 1 为准）",
+		}
+	}
+
+	advancedDesc := "通常无需填写：插件默认自动连接本机 MP 并直接复用 MP 宿主的 TMDB 配置与代理。仅当 MP 使用非默认端口或自动读取 API_TOKEN 失败时才需手动覆盖。"
+	if mp, ok := p.api.(*MPClient); ok {
+		base, tokenSrc, checked, connOK, errMsg := mp.ConnectionSummary()
+		if checked && connOK {
+			advancedDesc = fmt.Sprintf("✅ 已自动连通本机 MP 接口（%s，Token 来源：%s）；TMDB 元数据直接复用 MP 宿主，无需单独配置。以下仅在非默认端口或异常环境下手动覆盖。", base, tokenSrc)
+		} else if checked {
+			advancedDesc = fmt.Sprintf("⚠️ 当前未能自动连通本机 MP 接口（%s，Token 来源：%s，原因：%s）；请在下方核对监听地址或手动填写 MP API Token。", base, tokenSrc, nonEmptyOr(errMsg, "连接失败"))
+		}
+	}
+
 	tabs := []pluginsdk.UITab{
 		{
 			ID:    "chasing_tab",
@@ -260,8 +313,8 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 						{Key: "dry_run", Label: "观察模式（Dry-Run）", Type: "boolean", Default: true, Help: "开启后仅探测、算倒计时并展示拟议变更，不实际改动任何订阅"},
 						{Key: "notify", Label: "变更推送通知", Type: "boolean", Default: true, Help: "正式发生梯队升级、收回或老资源无源降级时发送汇总通知"},
 						{Key: "notify_in_dry_run", Label: "观察模式也推通知", Type: "boolean", Default: false, Help: "默认关闭避免测试期刷屏"},
-						{Key: "tier1_sites", Label: "Tier 1 优先站点", Type: "text", ColSpan: 2, Default: "audiences.me", Help: "支持域名、站名或站点 ID，逗号分隔（默认观众 audiences.me）"},
-						{Key: "tier2_sites", Label: "Tier 2 次优站点", Type: "text", ColSpan: 2, Default: "hhanclub.net,hhanclub.top,ptchdbits.co,hdsky.me", Help: "升级至 Tier 2 时自动与 Tier 1 合并生效（默认憨憨/彩虹岛/天空）；其余启用站点自动归入 Tier 3 全站"},
+						tier1Field,
+						tier2Field,
 					},
 				},
 				{
@@ -289,7 +342,7 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 				},
 				{
 					ID:           "sec_probe",
-					Title:        "3. 探测频控、排除名单与接口连接",
+					Title:        "3. 探测频控与排除名单",
 					Kind:         pluginsdk.SectionKindForm,
 					DataAction:   "/config",
 					SubmitAction: "/config",
@@ -302,10 +355,19 @@ func (p *Plugin) UISchema(ctx context.Context) (*pluginsdk.UISchema, error) {
 						{Key: "cold_probe_cooldown_hours", Label: "单订阅补充探测冷却（小时）", Type: "number", Default: 3, Help: "同一订阅两次关键词补探之间的最小间隔"},
 						{Key: "exclude_sub_ids", Label: "排除订阅 ID（逗号分隔）", Type: "text", ColSpan: 2, Help: "填入的订阅 ID 完全不纳管、不改动站点与规则组"},
 						{Key: "exclude_keywords", Label: "排除片名/备注关键词", Type: "text", ColSpan: 2, Help: "片名或订阅备注命中任意关键词即跳过纳管"},
-						{Key: "mp_api_url", Label: "MP 本机 API 地址", Type: "text", Default: defaultMPAPIURL, Help: "默认 http://127.0.0.1:13000"},
+					},
+				},
+				{
+					ID:           "sec_advanced",
+					Title:        "4. 高级连接兜底（通常无需修改）",
+					Description:  advancedDesc,
+					Kind:         pluginsdk.SectionKindForm,
+					DataAction:   "/config",
+					SubmitAction: "/config",
+					SubmitMethod: "POST",
+					Fields: []pluginsdk.UIFormField{
+						{Key: "mp_api_url", Label: "MP 本机 API 地址（可选覆盖）", Type: "text", Default: defaultMPAPIURL, Help: "默认 http://127.0.0.1:13000；仅自定义监听端口时修改"},
 						{Key: "mp_api_token", Label: "MP API Token（留空自动读取）", Type: "password", Help: "留空自动读取容器环境变量或 /config/app.env 中的 API_TOKEN"},
-						{Key: "tmdb_api_domain", Label: "TMDB API 域名（可选）", Type: "text", Help: "留空自动读取系统配置或默认 api.themoviedb.org"},
-						{Key: "tmdb_api_key", Label: "TMDB API Key（可选）", Type: "password", Help: "留空自动复用系统配置"},
 					},
 				},
 			},
@@ -407,4 +469,66 @@ func formatWatchesSummary(rec *RouteRecord) string {
 		return strings.Join(parts, " | ") + fmt.Sprintf(" +%d", len(keys)-3)
 	}
 	return strings.Join(parts, " | ")
+}
+
+func siteOptionValue(s SiteInfo) string {
+	if dom := strings.ToLower(strings.TrimSpace(s.Domain)); dom != "" {
+		return dom
+	}
+	return strconv.FormatInt(s.ID, 10)
+}
+
+func buildSiteOptions(sites []SiteInfo) []pluginsdk.UIOption {
+	sorted := append([]SiteInfo(nil), sites...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Pri != sorted[j].Pri {
+			return sorted[i].Pri < sorted[j].Pri
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	opts := make([]pluginsdk.UIOption, 0, len(sorted))
+	seen := make(map[string]bool, len(sorted))
+	for _, s := range sorted {
+		if !s.IsActive || s.ID <= 0 {
+			continue
+		}
+		val := siteOptionValue(s)
+		if val == "" || seen[val] {
+			continue
+		}
+		seen[val] = true
+		label := strings.TrimSpace(s.Name)
+		dom := strings.TrimSpace(s.Domain)
+		if label == "" {
+			label = nonEmptyOr(dom, strconv.FormatInt(s.ID, 10))
+		} else if dom != "" && !strings.EqualFold(label, dom) {
+			label = fmt.Sprintf("%s (%s)", label, dom)
+		}
+		opts = append(opts, pluginsdk.UIOption{
+			Label:       label,
+			Value:       val,
+			Description: fmt.Sprintf("站点 ID: %d · 域名: %s", s.ID, nonEmptyOr(dom, "-")),
+		})
+	}
+	return opts
+}
+
+func siteOptionValuesForIDs(ids []int64, tiers *TierResolution) []string {
+	out := make([]string, 0, len(ids))
+	if tiers == nil {
+		return out
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		s, ok := tiers.ByID[id]
+		if !ok {
+			continue
+		}
+		val := siteOptionValue(s)
+		if val != "" && !seen[val] {
+			seen[val] = true
+			out = append(out, val)
+		}
+	}
+	return out
 }

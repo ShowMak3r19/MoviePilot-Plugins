@@ -96,11 +96,11 @@ func ParseConfig(base Config, raw map[string]any) Config {
 	if _, ok := raw["notify_in_dry_run"]; ok {
 		cfg.NotifyInDryRun = webui.AsBool(raw, "notify_in_dry_run", cfg.NotifyInDryRun)
 	}
-	if _, ok := raw["tier1_sites"]; ok {
-		cfg.Tier1Sites = strings.TrimSpace(webui.AsString(raw, "tier1_sites", cfg.Tier1Sites))
+	if v, ok := raw["tier1_sites"]; ok {
+		cfg.Tier1Sites = parseSitesValue(v)
 	}
-	if _, ok := raw["tier2_sites"]; ok {
-		cfg.Tier2Sites = strings.TrimSpace(webui.AsString(raw, "tier2_sites", cfg.Tier2Sites))
+	if v, ok := raw["tier2_sites"]; ok {
+		cfg.Tier2Sites = parseSitesValue(v)
 	}
 	if _, ok := raw["tier1_wait_hours"]; ok {
 		v := webui.AsFloat(raw, "tier1_wait_hours", cfg.Tier1WaitHours)
@@ -219,6 +219,45 @@ func ParseConfig(base Config, raw map[string]any) Config {
 		cfg.TMDBAPIKey = strings.TrimSpace(webui.AsString(raw, "tmdb_api_key", cfg.TMDBAPIKey))
 	}
 	return cfg
+}
+
+// parseSitesValue 兼容前端 multiselect 数组与历史逗号字符串，去重后规范化为 CSV。
+func parseSitesValue(v any) string {
+	var rawItems []string
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		rawItems = webui.SplitCSV(val)
+	case []string:
+		for _, item := range val {
+			rawItems = append(rawItems, webui.SplitCSV(item)...)
+		}
+	case []any:
+		for _, item := range val {
+			if item == nil {
+				continue
+			}
+			rawItems = append(rawItems, webui.SplitCSV(fmt.Sprint(item))...)
+		}
+	default:
+		rawItems = webui.SplitCSV(fmt.Sprint(val))
+	}
+	seen := make(map[string]bool, len(rawItems))
+	out := make([]string, 0, len(rawItems))
+	for _, item := range rawItems {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		k := strings.ToLower(s)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
+	return strings.Join(out, ",")
 }
 
 func (c Config) ToMap() map[string]any {

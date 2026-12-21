@@ -309,6 +309,18 @@ func (p *Plugin) saveConfigMap(ctx context.Context, raw map[string]any) error {
 	return nil
 }
 
+// uiConfigMap 返回给前端 json_schema 表单的配置载荷：站点列表可用时将梯队站点归一化为标准 multiselect 数组。
+func (p *Plugin) uiConfigMap(ctx context.Context) map[string]any {
+	cfg := p.currentConfig()
+	m := cfg.ToMap()
+	if sites, err := p.api.ListSites(ctx); err == nil && len(buildSiteOptions(sites)) > 0 {
+		tiers := ResolveTiers(sites, cfg)
+		m["tier1_sites"] = siteOptionValuesForIDs(tiers.Tier1IDs, tiers)
+		m["tier2_sites"] = siteOptionValuesForIDs(tiers.Tier2IDs, tiers)
+	}
+	return m
+}
+
 func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
 	clean := "/" + strings.TrimLeft(strings.TrimSpace(req.Action), "/")
 	switch clean {
@@ -362,9 +374,9 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			if err := p.saveConfigMap(ctx, body); err != nil {
 				return pluginsdk.Fail("保存配置失败: " + err.Error())
 			}
-			return pluginsdk.OK(p.currentConfig().ToMap(), "配置已保存并生效")
+			return pluginsdk.OK(p.uiConfigMap(ctx), "配置已保存并生效")
 		}
-		return pluginsdk.OK(p.currentConfig().ToMap())
+		return pluginsdk.OK(p.uiConfigMap(ctx))
 	default:
 		return pluginsdk.OK(map[string]any{"ok": true})
 	}
