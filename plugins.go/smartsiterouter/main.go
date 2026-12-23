@@ -309,10 +309,11 @@ func (p *Plugin) saveConfigMap(ctx context.Context, raw map[string]any) error {
 	return nil
 }
 
-// uiConfigMap 返回给前端 json_schema 表单的配置载荷：站点列表可用时将梯队站点归一化为标准 multiselect 数组。
+// uiConfigMap 返回给前端 json_schema 表单的配置载荷：站点列表可用时将梯队站点与规则字段归一化为标准 multiselect 数组。
 func (p *Plugin) uiConfigMap(ctx context.Context) map[string]any {
 	cfg := p.currentConfig()
 	m := cfg.ToMap()
+	m["rule_relax_fields"] = cfg.RuleRelaxFieldList()
 	if sites, err := p.api.ListSites(ctx); err == nil && len(buildSiteOptions(sites)) > 0 {
 		tiers := ResolveTiers(sites, cfg)
 		m["tier1_sites"] = siteOptionValuesForIDs(tiers.Tier1IDs, tiers)
@@ -329,8 +330,11 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 		if err != nil {
 			return pluginsdk.Fail("扫描推进失败: " + err.Error())
 		}
-		msg := fmt.Sprintf("完成：纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，正式变更 %d / 观察拟议 %d",
+		msg := fmt.Sprintf("完成：纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，站点变更 %d / 拟议 %d",
 			stats.ManagedSubs, stats.ChasingSubs, stats.OldSubs, stats.FeedTorrents, stats.VerifiedMatches, stats.ChangesApplied, stats.ChangesPlanned)
+		if p.currentConfig().RuleFallbackEnabled {
+			msg += fmt.Sprintf("，规则降级 %d / 收回 %d / 拟议 %d", stats.RuleDegradesApplied, stats.RuleRestoresApplied, stats.RuleDegradesPlanned)
+		}
 		if len(stats.SkippedUnhealthySites) > 0 {
 			msg += fmt.Sprintf("，健康退让 %d 站[%s]", len(stats.SkippedUnhealthySites), strings.Join(stats.SkippedUnhealthySites, ","))
 		}
@@ -340,14 +344,24 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 		if err != nil {
 			return pluginsdk.Fail("状态推进失败: " + err.Error())
 		}
-		msg := fmt.Sprintf("状态推进完成：纳管 %d，正式变更 %d / 观察拟议 %d", stats.ManagedSubs, stats.ChangesApplied, stats.ChangesPlanned)
+		msg := fmt.Sprintf("状态推进完成：纳管 %d，站点变更 %d / 拟议 %d", stats.ManagedSubs, stats.ChangesApplied, stats.ChangesPlanned)
+		if p.currentConfig().RuleFallbackEnabled {
+			msg += fmt.Sprintf("，规则降级 %d / 收回 %d / 拟议 %d", stats.RuleDegradesApplied, stats.RuleRestoresApplied, stats.RuleDegradesPlanned)
+		}
 		return pluginsdk.OK(map[string]any{"message": msg, "stats": stats}, msg)
 	case "/restore":
 		cnt, err := p.RestoreAllBaselines(ctx)
 		if err != nil {
 			return pluginsdk.Fail("还原失败: " + err.Error())
 		}
-		msg := fmt.Sprintf("已还原 %d 条受管订阅的原始站点与规则组，并清空内部路由状态", cnt)
+		msg := fmt.Sprintf("已还原 %d 条受管订阅的原始站点、规则组与过滤规则，并清空内部路由状态", cnt)
+		return pluginsdk.OK(map[string]any{"restored": cnt, "message": msg}, msg)
+	case "/restore-rules":
+		cnt, err := p.RestoreAllRuleBaselines(ctx)
+		if err != nil {
+			return pluginsdk.Fail("还原规则失败: " + err.Error())
+		}
+		msg := fmt.Sprintf("已还原 %d 条订阅的原始过滤规则，并重置全部规则降级状态与连续锁定", cnt)
 		return pluginsdk.OK(map[string]any{"restored": cnt, "message": msg}, msg)
 	case "/override":
 		var body map[string]any
@@ -358,6 +372,19 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 			return pluginsdk.Fail("请提供有效的订阅 ID")
 		}
 		msg, err := p.OverrideSubscribeTier(ctx, subID, tier)
+		if err != nil {
+			return pluginsdk.Fail(err.Error())
+		}
+		return pluginsdk.OK(map[string]any{"message": msg}, msg)
+	case "/rule-override":
+		var body map[string]any
+		_ = json.Unmarshal(req.Body, &body)
+		subID := int64(webui.AsInt(body, "sub_id", 0))
+		override := webui.AsInt(body, "override", 0)
+		if subID <= 0 {
+			return pluginsdk.Fail("请提供有效的订阅 ID")
+		}
+		msg, err := p.OverrideSubscribeRule(ctx, subID, override)
 		if err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
@@ -420,6 +447,13 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		webui.WriteOK(w, map[string]any{"restored": cnt}, fmt.Sprintf("已还原 %d 条订阅", cnt))
+	case clean == "/restore-rules" && r.Method == http.MethodPost:
+		cnt, err := p.RestoreAllRuleBaselines(r.Context())
+		if err != nil {
+			webui.WriteErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		webui.WriteOK(w, map[string]any{"restored": cnt}, fmt.Sprintf("已还原 %d 条订阅规则", cnt))
 	case clean == "/override" && r.Method == http.MethodPost:
 		var body map[string]any
 		if err := webui.DecodeBody(r, &body); err != nil {
@@ -433,6 +467,24 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		msg, err := p.OverrideSubscribeTier(r.Context(), subID, tier)
+		if err != nil {
+			webui.WriteErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		webui.WriteOK(w, map[string]any{"message": msg}, msg)
+	case clean == "/rule-override" && r.Method == http.MethodPost:
+		var body map[string]any
+		if err := webui.DecodeBody(r, &body); err != nil {
+			webui.WriteErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		subID := int64(webui.AsInt(body, "sub_id", 0))
+		override := webui.AsInt(body, "override", 0)
+		if subID <= 0 {
+			webui.WriteErr(w, http.StatusBadRequest, "无效订阅 ID")
+			return
+		}
+		msg, err := p.OverrideSubscribeRule(r.Context(), subID, override)
 		if err != nil {
 			webui.WriteErr(w, http.StatusBadRequest, err.Error())
 			return

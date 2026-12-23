@@ -32,6 +32,22 @@ type Config struct {
 	OldMinSeedersProfile   string `json:"old_min_seeders_profile"`
 	OldEmptyRoundsFallback int    `json:"old_empty_rounds_fallback"`
 
+	// 资源规则梯队降级配置（订阅填充严规 → 放宽附加严规 → MP 底层规则）
+	RuleFallbackEnabled       bool    `json:"rule_fallback_enabled"`
+	RuleFallbackDryRun        bool    `json:"rule_fallback_dry_run"`
+	RuleRelaxFields           string  `json:"rule_relax_fields"`
+	RuleTwoStage              bool    `json:"rule_two_stage"`
+	RuleWaitHoursTV           float64 `json:"rule_wait_hours_tv"`
+	RuleWaitHoursMovie        float64 `json:"rule_wait_hours_movie"`
+	RuleOldWaitHours          float64 `json:"rule_old_wait_hours"`
+	RuleOldMinBlockedRounds   int     `json:"rule_old_min_blocked_rounds"`
+	RuleLockAfterConsecEps    int     `json:"rule_lock_after_consec_eps"`
+	RuleSyncFullSites         bool    `json:"rule_sync_full_sites"`
+	RuleUseDecisionTime       bool    `json:"rule_use_decision_time"`
+	RuleMaxDegradesPerRun     int     `json:"rule_max_degrades_per_run"`
+	RuleKeepIncludeCategories string  `json:"rule_keep_include_categories"`
+	RuleExcludeCategories     string  `json:"rule_exclude_categories"`
+
 	ScanIntervalMinutes    int  `json:"scan_interval_minutes"`
 	UnhealthyFailThreshold int  `json:"unhealthy_fail_threshold"`
 	NewSubWatchInterval    int  `json:"new_sub_watch_interval"`
@@ -67,8 +83,22 @@ func DefaultConfig() Config {
 		OldTVDays:              90,
 		OldMovieDays:           365,
 		ManageBestVersion:      false,
-		OldMinSeedersProfile:   "老资源最低做种",
-		OldEmptyRoundsFallback: 2,
+		OldMinSeedersProfile:      "老资源最低做种",
+		OldEmptyRoundsFallback:    2,
+		RuleFallbackEnabled:       false,
+		RuleFallbackDryRun:        true,
+		RuleRelaxFields:           "resolution,include,effect,quality",
+		RuleTwoStage:              true,
+		RuleWaitHoursTV:           24,
+		RuleWaitHoursMovie:        72,
+		RuleOldWaitHours:          2,
+		RuleOldMinBlockedRounds:   2,
+		RuleLockAfterConsecEps:    2,
+		RuleSyncFullSites:         true,
+		RuleUseDecisionTime:       true,
+		RuleMaxDegradesPerRun:     5,
+		RuleKeepIncludeCategories: "",
+		RuleExcludeCategories:     "",
 		ScanIntervalMinutes:    20,
 		UnhealthyFailThreshold: 2,
 		NewSubWatchInterval:    10,
@@ -158,6 +188,66 @@ func ParseConfig(base Config, raw map[string]any) Config {
 		if v >= 0 && v <= 20 {
 			cfg.OldEmptyRoundsFallback = v
 		}
+	}
+	if _, ok := raw["rule_fallback_enabled"]; ok {
+		cfg.RuleFallbackEnabled = webui.AsBool(raw, "rule_fallback_enabled", cfg.RuleFallbackEnabled)
+	}
+	if _, ok := raw["rule_fallback_dry_run"]; ok {
+		cfg.RuleFallbackDryRun = webui.AsBool(raw, "rule_fallback_dry_run", cfg.RuleFallbackDryRun)
+	}
+	if v, ok := raw["rule_relax_fields"]; ok {
+		cfg.RuleRelaxFields = parseRuleFieldsValue(v)
+	}
+	if _, ok := raw["rule_two_stage"]; ok {
+		cfg.RuleTwoStage = webui.AsBool(raw, "rule_two_stage", cfg.RuleTwoStage)
+	}
+	if _, ok := raw["rule_wait_hours_tv"]; ok {
+		v := webui.AsFloat(raw, "rule_wait_hours_tv", cfg.RuleWaitHoursTV)
+		if v >= 0 && v <= 720 {
+			cfg.RuleWaitHoursTV = v
+		}
+	}
+	if _, ok := raw["rule_wait_hours_movie"]; ok {
+		v := webui.AsFloat(raw, "rule_wait_hours_movie", cfg.RuleWaitHoursMovie)
+		if v >= 0 && v <= 720 {
+			cfg.RuleWaitHoursMovie = v
+		}
+	}
+	if _, ok := raw["rule_old_wait_hours"]; ok {
+		v := webui.AsFloat(raw, "rule_old_wait_hours", cfg.RuleOldWaitHours)
+		if v >= 0 && v <= 720 {
+			cfg.RuleOldWaitHours = v
+		}
+	}
+	if _, ok := raw["rule_old_min_blocked_rounds"]; ok {
+		v := webui.AsInt(raw, "rule_old_min_blocked_rounds", cfg.RuleOldMinBlockedRounds)
+		if v >= 0 && v <= 20 {
+			cfg.RuleOldMinBlockedRounds = v
+		}
+	}
+	if _, ok := raw["rule_lock_after_consec_eps"]; ok {
+		v := webui.AsInt(raw, "rule_lock_after_consec_eps", cfg.RuleLockAfterConsecEps)
+		if v >= 0 && v <= 50 {
+			cfg.RuleLockAfterConsecEps = v
+		}
+	}
+	if _, ok := raw["rule_sync_full_sites"]; ok {
+		cfg.RuleSyncFullSites = webui.AsBool(raw, "rule_sync_full_sites", cfg.RuleSyncFullSites)
+	}
+	if _, ok := raw["rule_use_decision_time"]; ok {
+		cfg.RuleUseDecisionTime = webui.AsBool(raw, "rule_use_decision_time", cfg.RuleUseDecisionTime)
+	}
+	if _, ok := raw["rule_max_degrades_per_run"]; ok {
+		v := webui.AsInt(raw, "rule_max_degrades_per_run", cfg.RuleMaxDegradesPerRun)
+		if v >= 0 && v <= 100 {
+			cfg.RuleMaxDegradesPerRun = v
+		}
+	}
+	if _, ok := raw["rule_keep_include_categories"]; ok {
+		cfg.RuleKeepIncludeCategories = strings.TrimSpace(webui.AsString(raw, "rule_keep_include_categories", cfg.RuleKeepIncludeCategories))
+	}
+	if _, ok := raw["rule_exclude_categories"]; ok {
+		cfg.RuleExcludeCategories = strings.TrimSpace(webui.AsString(raw, "rule_exclude_categories", cfg.RuleExcludeCategories))
 	}
 	if _, ok := raw["scan_interval_minutes"]; ok {
 		v := webui.AsInt(raw, "scan_interval_minutes", cfg.ScanIntervalMinutes)
@@ -260,6 +350,55 @@ func parseSitesValue(v any) string {
 	return strings.Join(out, ",")
 }
 
+var validRuleRelaxFields = map[string]bool{
+	"resolution": true,
+	"include":    true,
+	"effect":     true,
+	"quality":    true,
+	"exclude":    true,
+}
+
+// parseRuleFieldsValue 兼容 multiselect 数组与 CSV，仅保留合法订阅过滤字段名。
+func parseRuleFieldsValue(v any) string {
+	rawCSV := parseSitesValue(v)
+	items := webui.SplitCSV(rawCSV)
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		k := strings.ToLower(strings.TrimSpace(it))
+		if !validRuleRelaxFields[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return strings.Join(out, ",")
+}
+
+func (c Config) RuleRelaxFieldList() []string {
+	raw := webui.SplitCSV(c.RuleRelaxFields)
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, it := range raw {
+		k := strings.ToLower(strings.TrimSpace(it))
+		if !validRuleRelaxFields[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+func (c Config) RuleRelaxFieldSet() map[string]bool {
+	list := c.RuleRelaxFieldList()
+	m := make(map[string]bool, len(list))
+	for _, f := range list {
+		m[f] = true
+	}
+	return m
+}
+
 func (c Config) ToMap() map[string]any {
 	return map[string]any{
 		"enabled":                   c.Enabled,
@@ -278,8 +417,22 @@ func (c Config) ToMap() map[string]any {
 		"old_tv_days":               c.OldTVDays,
 		"old_movie_days":            c.OldMovieDays,
 		"manage_best_version":       c.ManageBestVersion,
-		"old_min_seeders_profile":   c.OldMinSeedersProfile,
-		"old_empty_rounds_fallback": c.OldEmptyRoundsFallback,
+		"old_min_seeders_profile":      c.OldMinSeedersProfile,
+		"old_empty_rounds_fallback":    c.OldEmptyRoundsFallback,
+		"rule_fallback_enabled":        c.RuleFallbackEnabled,
+		"rule_fallback_dry_run":        c.RuleFallbackDryRun,
+		"rule_relax_fields":            c.RuleRelaxFields,
+		"rule_two_stage":               c.RuleTwoStage,
+		"rule_wait_hours_tv":           c.RuleWaitHoursTV,
+		"rule_wait_hours_movie":        c.RuleWaitHoursMovie,
+		"rule_old_wait_hours":          c.RuleOldWaitHours,
+		"rule_old_min_blocked_rounds":  c.RuleOldMinBlockedRounds,
+		"rule_lock_after_consec_eps":   c.RuleLockAfterConsecEps,
+		"rule_sync_full_sites":         c.RuleSyncFullSites,
+		"rule_use_decision_time":       c.RuleUseDecisionTime,
+		"rule_max_degrades_per_run":    c.RuleMaxDegradesPerRun,
+		"rule_keep_include_categories": c.RuleKeepIncludeCategories,
+		"rule_exclude_categories":      c.RuleExcludeCategories,
 		"scan_interval_minutes":     c.ScanIntervalMinutes,
 		"unhealthy_fail_threshold":  c.UnhealthyFailThreshold,
 		"new_sub_watch_interval":    c.NewSubWatchInterval,

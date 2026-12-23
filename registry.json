@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "ShowMak3r19 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-21T04:29:53Z",
+  "updated_at": "2026-12-23T09:07:23Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -352,7 +352,7 @@
       "version": "1.0.3",
       "api_version": 1,
       "runtime": "binary",
-      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie & UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
+      "description": "定时巡检站点 Cookie 有效性，失效时经由 FlareSolverr 模拟登录获取最新 Cookie \u0026 UA 并自动加密写回本地 CookieCloud，联动宿主刷新站点凭据（移植自 thsrite/MoviePilot-Plugins）。",
       "author": "ShowMak3r19 (port of thsrite)",
       "author_url": "https://github.com/thsrite/MoviePilot-Plugins",
       "label": "站点,Cookie,保活,FlareSolverr",
@@ -381,10 +381,10 @@
     {
       "id": "SmartSiteRouter",
       "name": "智能梯队选站",
-      "version": "1.0.7",
+      "version": "1.1.0",
       "api_version": 1,
       "runtime": "binary",
-      "description": "面向追新吃 115 秒传与老资源防死种的三档梯队动态选站管家：全部追新从 Tier 1（观众）起跑，低频扫描非观众站最新流并同步合并二级分类规则与原生规则引擎 L1 验真，仅当他站出现合规可用资源后启动倒计时（Tier 1 2h → Tier 2 4h → 全站，且尊重原显式站点池上限），单集入库后自动收回 Tier 1；老剧/已完结/老电影自动全站并叠加最低做种数前置规则组，连续无源自动卸下兜底。",
+      "description": "面向追新吃 115 秒传、老资源防死种与画质/规则无源自动降级的双维梯队管家：站点梯队按观众 → 主力大站 → 全站两段推进并单集收回；资源规则梯队支持在迟迟不出 4K/HDR/国语等订阅严规资源时，自动渐进降级至 MP 底层规则（默认保留 exclude）并同步放开站点补搜，支持连载剧单集收回与连续 N 集降级锁定。",
       "author": "ShowMak3r19",
       "author_url": "https://github.com/ShowMak3r19/MoviePilot-Plugins",
       "label": "订阅,站点,优先级,115秒传,自动化",
@@ -404,14 +404,14 @@
       "requires": {},
       "artifacts": {
         "linux/amd64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.22/SmartSiteRouter-1.0.7-linux-amd64.tar.gz",
-          "sha256": "1455eb955c10816453aa61035eb7ac9c91aa0e9d00120d7b85a628ab6f185dbe",
-          "size": 3444206
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.23/SmartSiteRouter-1.1.0-linux-amd64.tar.gz",
+          "sha256": "677be5bce8fb6a8e846aff673116a2b41e35b9b558b312c5bf8ca49063ba5df7",
+          "size": 3631736
         },
         "linux/arm64": {
-          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.22/SmartSiteRouter-1.0.7-linux-arm64.tar.gz",
-          "sha256": "396c3f6892620ce885955d90402f496cd891095ab4f8fbdc12d2fdabba2b3c05",
-          "size": 3089510
+          "url": "https://github.com/ShowMak3r19/MoviePilot-Plugins/releases/download/go-plugins-v1.0.23/SmartSiteRouter-1.1.0-linux-arm64.tar.gz",
+          "sha256": "7b8a09fb491f40d0d82356c033ffcbc9af1f73d226672553bee5c8d983c2e8a3",
+          "size": 3272693
         }
       }
     },

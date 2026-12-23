@@ -3,9 +3,9 @@ runtime: binary
 id: SmartSiteRouter
 storage_namespace: SmartSiteRouter
 name: 智能梯队选站
-version: 1.0.7
+version: 1.1.0
 min_core_version: "1.0.0"
-description: 面向追新吃 115 秒传与老资源防死种的三档梯队动态选站管家：全部追新从 Tier 1（观众）起跑，低频扫描非观众站最新流并同步合并二级分类规则与原生规则引擎 L1 验真，仅当他站出现合规可用资源后启动倒计时（Tier 1 2h → Tier 2 4h → 全站，且尊重原显式站点池上限），单集入库后自动收回 Tier 1；老剧/已完结/老电影自动全站并叠加最低做种数前置规则组，连续无源自动卸下兜底。
+description: 面向追新吃 115 秒传、老资源防死种与画质/规则无源自动降级的双维梯队管家：站点梯队按观众 → 主力大站 → 全站两段推进并单集收回；资源规则梯队支持在迟迟不出 4K/HDR/国语等订阅严规资源时，自动渐进降级至 MP 底层规则（默认保留 exclude）并同步放开站点补搜，支持连载剧单集收回与连续 N 集降级锁定。
 author: ShowMak3r19
 author_url: https://github.com/ShowMak3r19/MoviePilot-Plugins
 label: 订阅,站点,优先级,115秒传,自动化

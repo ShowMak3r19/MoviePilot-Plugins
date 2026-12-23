@@ -27,6 +27,9 @@ type TickStats struct {
 	VerifiedMatches       int
 	ChangesApplied        int
 	ChangesPlanned        int
+	RuleDegradesApplied   int
+	RuleDegradesPlanned   int
+	RuleRestoresApplied   int
 	SkippedUnhealthySites []string
 	Errors                []string
 }
@@ -377,7 +380,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		}
 	}
 
-	// 4. 并发扫描非 Tier 1 站点首页最新流（一轮仅 O(6) 请求，3 并发约 2 秒完成）
+	// 4. 并发扫描站点首页最新流（开启规则降级时顺带覆盖 Tier 1 观众站，共 O(7) 请求，3 并发约 2 秒完成）
 	type taggedTorrent struct {
 		Tier TierLevel
 		Site SiteInfo
@@ -385,7 +388,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 	}
 	var feedPool []taggedTorrent
 	unhealthySites := map[int64]bool{}
-	if scanFeeds && len(chasingSubs) > 0 {
+	if scanFeeds && (len(chasingSubs) > 0 || (cfg.RuleFallbackEnabled && len(eligible) > 0)) {
 		// 先查询 MP 实时站点健康/熔断快照，对已熔断或濒临熔断站点主动退让，避免补刀推爆熔断及穿透 /site/resource RSS 兜底
 		statByDomain := map[string]SiteStatistic{}
 		if siteStats, serr := p.api.GetSiteStatistics(ctx); serr == nil {
@@ -396,9 +399,14 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 			}
 		}
 
-		nonT1 := append(append([]int64(nil), tiers.Tier2IDs...), tiers.Tier3IDs...)
-		scanTargets := make([]int64, 0, len(nonT1))
-		for _, sid := range nonT1 {
+		var candidateSites []int64
+		if cfg.RuleFallbackEnabled {
+			candidateSites = append(candidateSites, tiers.Tier1IDs...)
+		}
+		candidateSites = append(candidateSites, tiers.Tier2IDs...)
+		candidateSites = append(candidateSites, tiers.Tier3IDs...)
+		scanTargets := make([]int64, 0, len(candidateSites))
+		for _, sid := range candidateSites {
 			sInfo := tiers.ByID[sid]
 			if st, ok := statByDomain[normalizeSiteDomainKey(sInfo.Domain)]; ok {
 				if st.CircuitOpen {
@@ -468,7 +476,7 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		stats.FeedTorrents = len(feedPool)
 	}
 
-	// 5. 加载持久化路由表并推进每个订阅
+	// 5. 加载持久化路由表并并发预拉所需订阅的 MP 决策历史（纯本机零站点请求）
 	routes := p.store.ReadRoutes(ctx)
 	routesDirty := false
 	for sidStr := range routes {
@@ -478,8 +486,34 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		}
 	}
 
+	effectiveRuleDryRun := cfg.DryRun || cfg.RuleFallbackDryRun
+	relaxSet := cfg.RuleRelaxFieldSet()
+	var needDecisionIDs []int64
+	for _, s := range eligible {
+		sidStr := strconv.FormatInt(s.ID, 10)
+		rec := routes[sidStr]
+		needOldDec := subModes[s.ID] == ModeOld && cfg.OldMinSeedersProfile != "" && minSeedersProfileReady &&
+			rec != nil && !rec.OldFallbackRelaxed && rec.MinSeedersAppliedAt > 0 && cfg.OldEmptyRoundsFallback > 0
+		needRuleDec := false
+		if cfg.RuleFallbackEnabled && !isCategoryInCSV(s.MediaCategory, cfg.RuleExcludeCategories) {
+			keepInc := isCategoryInCSV(s.MediaCategory, cfg.RuleKeepIncludeCategories)
+			origRules := snapshotSubRules(s)
+			if rec != nil && rec.RuleBaselineSaved {
+				origRules = rec.OrigRules
+			}
+			if hasAnyRelaxableRule(origRules, relaxSet, keepInc) {
+				needRuleDec = true
+			}
+		}
+		if needOldDec || needRuleDec {
+			needDecisionIDs = append(needDecisionIDs, s.ID)
+		}
+	}
+	decisionsMap := p.fetchDecisionsConcurrent(ctx, needDecisionIDs)
+
 	var notifyLines []string
 	coldProbeUsed := 0
+	ruleDegradesUsed := 0
 	tickStarted := time.Now()
 
 	for _, s := range eligible {
@@ -490,8 +524,10 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		rec := routes[sidStr]
 		if rec == nil {
 			rec = &RouteRecord{
-				SubscribeID: s.ID,
-				Watches:     map[string]*EpisodeWatch{},
+				SubscribeID:      s.ID,
+				Watches:          map[string]*EpisodeWatch{},
+				RuleWatches:      map[string]*RuleWatch{},
+				RuleDegradedKeys: map[string]RuleTierLevel{},
 			}
 			routes[sidStr] = rec
 			routesDirty = true
@@ -503,6 +539,9 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 			rec.OrigSites = append([]int64(nil), s.Sites...)
 			rec.OrigFilterGroups = append([]string(nil), s.FilterGroups...)
 			rec.BaselineSaved = true
+			routesDirty = true
+		}
+		if syncRuleBaseline(rec, s, effectiveRuleDryRun) {
 			routesDirty = true
 		}
 
@@ -527,16 +566,20 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 		catRule := matchSubscribeCategoryRule(s, catRules)
 		effPool := resolveEffectiveSitePool(rec.OrigSites, catRule, tiers, cfg.RespectOrigSitePool)
+		var origAllowed map[int64]bool
+		if len(effPool) > 0 {
+			origAllowed = int64SliceToSet(effPool)
+		}
+		profName := resolvePrimaryProfileName(s, globalGroups, profiles)
+		strictSeenKeys := map[string]bool{}
 
 		if rec.Mode == ModeChasing {
-			var origAllowed map[int64]bool
-			if len(effPool) > 0 {
-				origAllowed = int64SliceToSet(effPool)
-			}
-
-			// A. 用首页流候选匹配 + 原站点池过滤 + 新鲜度校验 + 订阅与分类规则校验 + L1 验真
+			// A. 用非观众站首页流候选匹配 + 原站点池过滤 + 新鲜度校验 + 订阅与分类规则校验 + L1 验真
 			var matched []matchedCandidate
 			for _, ft := range feedPool {
+				if ft.Tier == Tier1 {
+					continue
+				}
 				if origAllowed != nil && !origAllowed[ft.Site.ID] {
 					continue
 				}
@@ -573,11 +616,13 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 			// C. 调用 MP-Go 原生 ruletest/pk 过 L1 规则验真
 			if len(matched) > 0 {
-				profName := resolvePrimaryProfileName(s, globalGroups, profiles)
 				passed := p.verifyCandidatesWithPK(ctx, s.ID, profName, matched, minSeedersProfileReady)
 				stats.VerifiedMatches += len(passed)
 				for _, mc := range passed {
 					recordWatchSighting(rec, mc, cfg, now)
+					for _, wk := range mc.WatchKeys {
+						strictSeenKeys[wk] = true
+					}
 					routesDirty = true
 				}
 			}
@@ -601,7 +646,11 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 
 			if cfg.OldMinSeedersProfile != "" && minSeedersProfileReady {
 				if !rec.OldFallbackRelaxed && rec.MinSeedersAppliedAt > 0 && cfg.OldEmptyRoundsFallback > 0 {
-					if dec, derr := p.api.GetSubscribeDecisions(ctx, s.ID); derr == nil && dec != nil {
+					dec := decisionsMap[s.ID]
+					if dec == nil {
+						dec, _ = p.api.GetSubscribeDecisions(ctx, s.ID)
+					}
+					if dec != nil {
 						if shouldRelaxOldMinSeeders(dec, rec.MinSeedersAppliedAt, cfg.OldEmptyRoundsFallback) {
 							rec.OldFallbackRelaxed = true
 							routesDirty = true
@@ -625,78 +674,255 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 			}
 		}
 
-		// 检查是否需要实际变更
+		// E. 资源规则梯队降级探测与推进（订阅填充严规 → 放宽附加严规 → MP 底层规则）
+		targetRuleStage := RuleTierStrict
+		targetRules := rec.OrigRules
+		var ruleNextTrans int64
+		var readyRuleKeys []string
+		ruleStatusNote := "规则降级未启用"
+		if cfg.RuleFallbackEnabled {
+			keepInc := isCategoryInCSV(s.MediaCategory, cfg.RuleKeepIncludeCategories)
+			if !isCategoryInCSV(s.MediaCategory, cfg.RuleExcludeCategories) && hasAnyRelaxableRule(rec.OrigRules, relaxSet, keepInc) {
+				var strictFeedCands []ruleFallbackCandidate
+				var fallbackCands []ruleFallbackCandidate
+
+				// 通道 1：全站首页最新流（含 Tier 1 观众站）
+				for _, ft := range feedPool {
+					if origAllowed != nil && !origAllowed[ft.Site.ID] {
+						continue
+					}
+					if rec.Mode == ModeChasing && !isFreshChasingTorrent(ft.Tor, cfg, now) {
+						continue
+					}
+					wks := matchTorrentToSubscribe(s, meta, ft.Tor)
+					if len(wks) == 0 {
+						continue
+					}
+					st, ok := classifyCandidateRuleStage(rec.OrigRules, relaxSet, keepInc, cfg.RuleTwoStage, ft.Tor)
+					if !ok {
+						continue
+					}
+					seenUnix := now.Unix()
+					if cfg.UseTorrentPubDate {
+						if pubUnix := parseTorrentPubDateUnix(ft.Tor.PubDate, now.Location()); pubUnix > 0 && pubUnix <= seenUnix && seenUnix-pubUnix <= 7*24*3600 {
+							seenUnix = pubUnix
+						}
+					}
+					rc := ruleFallbackCandidate{
+						Stage:     st,
+						Site:      ft.Site,
+						Tor:       ft.Tor,
+						WatchKeys: wks,
+						SeenUnix:  seenUnix,
+						RoundIdx:  -1,
+					}
+					if st == RuleTierStrict {
+						strictFeedCands = append(strictFeedCands, rc)
+					} else {
+						fallbackCands = append(fallbackCands, rc)
+					}
+				}
+
+				// 通道 2：MP 原生订阅决策历史 decisions（覆盖老电影、观众站历史拦截与全站搜索记录）
+				if dec := decisionsMap[s.ID]; dec != nil {
+					decCands, decStrict := extractDecisionRuleCandidates(
+						s, meta, dec, rec.OrigRules, relaxSet, keepInc, origAllowed, tiers, cfg, rec.Mode, now,
+					)
+					for wk := range decStrict {
+						strictSeenKeys[wk] = true
+					}
+					fallbackCands = append(fallbackCands, decCands...)
+				}
+
+				bypassSeeders := rec.Mode == ModeChasing || rec.OldFallbackRelaxed || !minSeedersProfileReady
+				if len(strictFeedCands) > 0 {
+					passedStrict := p.verifyRuleCandidatesWithPK(ctx, s.ID, profName, strictFeedCands, bypassSeeders)
+					for _, rc := range passedStrict {
+						for _, wk := range rc.WatchKeys {
+							strictSeenKeys[wk] = true
+						}
+					}
+				}
+				if len(fallbackCands) > 0 {
+					passedFallback := p.verifyRuleCandidatesWithPK(ctx, s.ID, profName, fallbackCands, bypassSeeders)
+					if recordRuleWatchSightings(rec, passedFallback, now) {
+						routesDirty = true
+					}
+				}
+			}
+
+			targetRuleStage, targetRules, ruleNextTrans, readyRuleKeys, ruleStatusNote =
+				EvaluateRuleFallback(rec, s, cfg, strictSeenKeys, now)
+		}
+
+		curRules := snapshotSubRules(s)
+		rulePatch := diffRulePatch(curRules, targetRules)
+		rulesChanged := cfg.RuleFallbackEnabled && len(rulePatch) > 0
+		isRuleDegrading := rulesChanged && targetRuleStage > rec.AppliedRuleStage
+		isRuleRestoring := rulesChanged && targetRuleStage < rec.AppliedRuleStage
+		ruleThrottled := false
+		if !effectiveRuleDryRun && isRuleDegrading && cfg.RuleMaxDegradesPerRun > 0 && ruleDegradesUsed >= cfg.RuleMaxDegradesPerRun {
+			ruleThrottled = true
+			ruleStatusNote = fmt.Sprintf("本轮已达单轮降级上限(%d)，下轮继续：%s", cfg.RuleMaxDegradesPerRun, ruleStatusNote)
+		}
+
+		// 规则降级正式生效时，同步放开至全站/原站点池上限（A3）
+		ruleSyncedSites := false
+		if cfg.RuleFallbackEnabled && !effectiveRuleDryRun && !ruleThrottled && targetRuleStage > RuleTierStrict && cfg.RuleSyncFullSites {
+			targetTier = Tier3
+			targetSites = resolveTargetSitesWithPool(Tier3, effPool, tiers)
+			ruleSyncedSites = true
+			if rec.Mode == ModeChasing {
+				statusNote = fmt.Sprintf("规则已降级(%s)，同步放开站点池", targetRuleStage.Label())
+				nextTrans = 0
+			}
+		}
+
+		// 检查站点/规则组是否需要变更
 		sitesChanged := !sameInt64Set(s.Sites, targetSites)
 		groupsChanged := !sameStringSlice(s.FilterGroups, targetGroups)
 		planSig := buildAuditPlanSignature(rec, targetTier, targetSites, targetGroups)
 		planChanged := rec.LastAuditedPlanSig != planSig
+		rulePlanSig := buildRuleAuditSignature(rec, targetRuleStage, targetRules)
+		rulePlanChanged := rec.LastAuditedRuleSig != rulePlanSig
 
 		rec.PlannedTier = targetTier
 		rec.PlannedSites = append([]int64(nil), targetSites...)
 		rec.PlannedFilterGroups = append([]string(nil), targetGroups...)
 		rec.NextTransitionAt = nextTrans
 		rec.StatusNote = statusNote
+		rec.PlannedRuleStage = targetRuleStage
+		rec.PlannedRules = targetRules
+		rec.RuleNextTransitionAt = ruleNextTrans
+		rec.RuleStatusNote = ruleStatusNote
 		rec.UpdatedAt = now.Unix()
 		routesDirty = true
 
-		if !sitesChanged && !groupsChanged {
-			if cfg.DryRun && planChanged && len(rec.Watches) > 0 {
+		// 处理观察模式与无变更状态同步
+		siteNeedsApply := !cfg.DryRun && (sitesChanged || groupsChanged)
+		ruleNeedsApply := cfg.RuleFallbackEnabled && !effectiveRuleDryRun && rulesChanged && !ruleThrottled
+
+		if cfg.DryRun {
+			if sitesChanged || groupsChanged {
+				stats.ChangesPlanned++
+				if planChanged {
+					actionDesc := describeTransition(s, rec, targetTier, targetSites, targetGroups, tiers)
+					rec.LastAuditedPlanSig = planSig
+					p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), actionDesc, statusNote)
+					if cfg.Notify && cfg.NotifyInDryRun {
+						notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+					}
+				}
+			} else if planChanged && len(rec.Watches) > 0 {
 				rec.LastAuditedPlanSig = planSig
 				p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), targetTier.Label()+"（线索更新）", statusNote)
-			} else if !cfg.DryRun {
-				rec.AppliedTier = targetTier
-				rec.AppliedSites = append([]int64(nil), targetSites...)
-				rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
-				rec.LastAuditedPlanSig = planSig
 			}
-			continue
+		} else if !sitesChanged && !groupsChanged {
+			rec.AppliedTier = targetTier
+			rec.AppliedSites = append([]int64(nil), targetSites...)
+			rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+			rec.LastAuditedPlanSig = planSig
 		}
 
-		actionDesc := describeTransition(s, rec, targetTier, targetSites, targetGroups, tiers)
-		if cfg.DryRun {
-			stats.ChangesPlanned++
-			if planChanged {
-				rec.LastAuditedPlanSig = planSig
-				p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), actionDesc, statusNote)
-				if cfg.Notify && cfg.NotifyInDryRun {
-					notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+		if cfg.RuleFallbackEnabled {
+			if effectiveRuleDryRun {
+				if rulesChanged {
+					stats.RuleDegradesPlanned++
+					if rulePlanChanged {
+						ruleAct := describeRuleTransition(curRules, targetRules, targetRuleStage)
+						rec.LastAuditedRuleSig = rulePlanSig
+						p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), ruleAct, ruleStatusNote)
+						if cfg.Notify && cfg.NotifyInDryRun {
+							notifyLines = append(notifyLines, fmt.Sprintf("- [观察] `%s`：%s（%s）", formatSubTitle(s), ruleAct, ruleStatusNote))
+						}
+					}
+				} else if rulePlanChanged && len(rec.RuleWatches) > 0 {
+					rec.LastAuditedRuleSig = rulePlanSig
+					p.recordAudit(ctx, "观察", s.ID, formatSubTitle(s), targetRuleStage.Label()+"（规则线索更新）", ruleStatusNote)
 				}
+			} else if !rulesChanged {
+				rec.AppliedRuleStage = targetRuleStage
+				rec.AppliedRules = targetRules
+				rec.LastAuditedRuleSig = rulePlanSig
 			}
+		}
+
+		if !siteNeedsApply && !ruleNeedsApply {
 			continue
 		}
 
-		// 正式执行增量 PATCH（只改 sites / filter_groups，绝不覆盖运行态字段）
+		// 正式执行增量 PATCH（合并站点/规则组与规则降级字段，单次原子提交，绝不覆盖运行态字段）
 		patch := map[string]any{}
-		if sitesChanged {
-			if targetSites == nil {
-				targetSites = []int64{}
+		if siteNeedsApply {
+			if sitesChanged {
+				if targetSites == nil {
+					targetSites = []int64{}
+				}
+				patch["sites"] = targetSites
 			}
-			patch["sites"] = targetSites
-		}
-		if groupsChanged {
-			if targetGroups == nil {
-				targetGroups = []string{}
+			if groupsChanged {
+				if targetGroups == nil {
+					targetGroups = []string{}
+				}
+				patch["filter_groups"] = targetGroups
 			}
-			patch["filter_groups"] = targetGroups
 		}
+		if ruleNeedsApply {
+			for k, v := range rulePatch {
+				patch[k] = v
+			}
+			if isRuleDegrading && cfg.TriggerSearchOnUpgrade {
+				needSearch = true
+			}
+		}
+		if ruleSyncedSites && sitesChanged && cfg.TriggerSearchOnUpgrade {
+			needSearch = true
+		}
+
 		if uerr := p.api.UpdateSubscribe(ctx, s.ID, patch); uerr != nil {
 			stats.Errors = append(stats.Errors, fmt.Sprintf("更新 #%d %s 失败: %v", s.ID, s.Name, uerr))
 			continue
 		}
-		stats.ChangesApplied++
-		rec.AppliedTier = targetTier
-		rec.AppliedSites = append([]int64(nil), targetSites...)
-		rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
-		rec.LastAuditedPlanSig = planSig
-		if rec.Mode == ModeOld && containsString(targetGroups, cfg.OldMinSeedersProfile) && rec.MinSeedersAppliedAt == 0 {
-			rec.MinSeedersAppliedAt = now.Unix()
+
+		if siteNeedsApply {
+			actionDesc := describeTransition(s, rec, targetTier, targetSites, targetGroups, tiers)
+			stats.ChangesApplied++
+			rec.AppliedTier = targetTier
+			rec.AppliedSites = append([]int64(nil), targetSites...)
+			rec.AppliedFilterGroups = append([]string(nil), targetGroups...)
+			rec.LastAuditedPlanSig = planSig
+			if rec.Mode == ModeOld && containsString(targetGroups, cfg.OldMinSeedersProfile) && rec.MinSeedersAppliedAt == 0 {
+				rec.MinSeedersAppliedAt = now.Unix()
+			}
+			p.recordAudit(ctx, "正式", s.ID, formatSubTitle(s), actionDesc, statusNote)
+			if cfg.Notify {
+				notifyLines = append(notifyLines, fmt.Sprintf("- `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
+			}
+		}
+		if ruleNeedsApply {
+			ruleAct := describeRuleTransition(curRules, targetRules, targetRuleStage)
+			rec.AppliedRuleStage = targetRuleStage
+			rec.AppliedRules = targetRules
+			rec.LastAuditedRuleSig = rulePlanSig
+			if isRuleDegrading {
+				ruleDegradesUsed++
+				stats.RuleDegradesApplied++
+				if rec.RuleDegradedKeys == nil {
+					rec.RuleDegradedKeys = map[string]RuleTierLevel{}
+				}
+				for _, wk := range readyRuleKeys {
+					rec.RuleDegradedKeys[wk] = targetRuleStage
+				}
+			} else if isRuleRestoring {
+				stats.RuleRestoresApplied++
+			}
+			p.recordAudit(ctx, "正式", s.ID, formatSubTitle(s), ruleAct, ruleStatusNote)
+			if cfg.Notify {
+				notifyLines = append(notifyLines, fmt.Sprintf("- `%s`：%s（%s）", formatSubTitle(s), ruleAct, ruleStatusNote))
+			}
 		}
 		if needSearch {
 			_ = p.api.ForceSearchSubscribe(ctx, s.ID)
-		}
-		p.recordAudit(ctx, "正式", s.ID, formatSubTitle(s), actionDesc, statusNote)
-		if cfg.Notify {
-			notifyLines = append(notifyLines, fmt.Sprintf("- `%s`：%s（%s）", formatSubTitle(s), actionDesc, statusNote))
 		}
 	}
 
@@ -727,8 +953,12 @@ func (p *Plugin) RunTick(ctx context.Context, scanFeeds bool) (TickStats, error)
 		})
 	}
 
-	summary := fmt.Sprintf("纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，正式变更 %d / 观察拟议 %d",
+	summary := fmt.Sprintf("纳管 %d（追新 %d / 老资源 %d），流扫描 %d 条，L1 命中 %d，站点变更 %d / 拟议 %d",
 		stats.ManagedSubs, stats.ChasingSubs, stats.OldSubs, stats.FeedTorrents, stats.VerifiedMatches, stats.ChangesApplied, stats.ChangesPlanned)
+	if cfg.RuleFallbackEnabled {
+		summary += fmt.Sprintf("，规则降级 %d / 收回 %d / 拟议 %d",
+			stats.RuleDegradesApplied, stats.RuleRestoresApplied, stats.RuleDegradesPlanned)
+	}
 	if len(stats.SkippedUnhealthySites) > 0 {
 		summary += fmt.Sprintf("，健康退让 %d 站[%s]", len(stats.SkippedUnhealthySites), strings.Join(stats.SkippedUnhealthySites, ","))
 	}
@@ -780,20 +1010,27 @@ func (p *Plugin) HandleNewSubscribeFast(ctx context.Context, sub *SubscribeRecor
 	meta, _ := p.api.FetchMediaMeta(ctx, sub)
 	mode, reason := ClassifySubscribeMode(sub, meta, cfg, p.now())
 
+	initRules := snapshotSubRules(sub)
 	rec := &RouteRecord{
-		SubscribeID:      sub.ID,
-		Title:            sub.Name,
-		Year:             sub.Year,
-		Type:             normalizeMediaType(sub.Type),
-		Category:         sub.MediaCategory,
-		Mode:             mode,
-		ModeReason:       reason,
-		BaselineSaved:    true,
-		OrigSites:        append([]int64(nil), sub.Sites...),
-		OrigFilterGroups: append([]string(nil), sub.FilterGroups...),
-		Watches:          map[string]*EpisodeWatch{},
-		Managed:          true,
-		UpdatedAt:        p.now().Unix(),
+		SubscribeID:       sub.ID,
+		Title:             sub.Name,
+		Year:              sub.Year,
+		Type:              normalizeMediaType(sub.Type),
+		Category:          sub.MediaCategory,
+		Mode:              mode,
+		ModeReason:        reason,
+		BaselineSaved:     true,
+		OrigSites:         append([]int64(nil), sub.Sites...),
+		OrigFilterGroups:  append([]string(nil), sub.FilterGroups...),
+		RuleBaselineSaved: true,
+		OrigRules:         initRules,
+		AppliedRules:      initRules,
+		PlannedRules:      initRules,
+		Watches:           map[string]*EpisodeWatch{},
+		RuleWatches:       map[string]*RuleWatch{},
+		RuleDegradedKeys:  map[string]RuleTierLevel{},
+		Managed:           true,
+		UpdatedAt:         p.now().Unix(),
 	}
 	if sub.Season != nil {
 		rec.Season = *sub.Season
@@ -828,7 +1065,7 @@ func (p *Plugin) HandleNewSubscribeFast(ctx context.Context, sub *SubscribeRecor
 	})
 }
 
-// RestoreAllBaselines 将所有曾被正式修改的订阅无损还原至接管前的 sites 与 filter_groups。
+// RestoreAllBaselines 将所有曾被正式修改的订阅无损还原至接管前的 sites、filter_groups 与过滤规则字段。
 func (p *Plugin) RestoreAllBaselines(ctx context.Context) (int, error) {
 	p.runMu.Lock()
 	defer p.runMu.Unlock()
@@ -836,25 +1073,39 @@ func (p *Plugin) RestoreAllBaselines(ctx context.Context) (int, error) {
 	routes := p.store.ReadRoutes(ctx)
 	restored := 0
 	for _, rec := range routes {
-		if rec == nil || !rec.BaselineSaved || rec.AppliedTier == 0 {
+		if rec == nil {
 			continue
 		}
-		origSites := rec.OrigSites
-		if origSites == nil {
-			origSites = []int64{}
+		needSites := rec.BaselineSaved && rec.AppliedTier != 0
+		needRules := rec.RuleBaselineSaved && (rec.AppliedRuleStage > RuleTierStrict || !sameRuleSnapshot(rec.AppliedRules, rec.OrigRules))
+		if !needSites && !needRules {
+			continue
 		}
-		origGroups := rec.OrigFilterGroups
-		if origGroups == nil {
-			origGroups = []string{}
+		patch := map[string]any{}
+		if needSites {
+			origSites := rec.OrigSites
+			if origSites == nil {
+				origSites = []int64{}
+			}
+			origGroups := rec.OrigFilterGroups
+			if origGroups == nil {
+				origGroups = []string{}
+			}
+			patch["sites"] = origSites
+			patch["filter_groups"] = origGroups
 		}
-		if err := p.api.UpdateSubscribe(ctx, rec.SubscribeID, map[string]any{
-			"sites":         origSites,
-			"filter_groups": origGroups,
-		}); err != nil {
+		if needRules {
+			patch["resolution"] = rec.OrigRules.Resolution
+			patch["quality"] = rec.OrigRules.Quality
+			patch["effect"] = rec.OrigRules.Effect
+			patch["include"] = rec.OrigRules.Include
+			patch["exclude"] = rec.OrigRules.Exclude
+		}
+		if err := p.api.UpdateSubscribe(ctx, rec.SubscribeID, patch); err != nil {
 			continue
 		}
 		restored++
-		p.recordAudit(ctx, "正式", rec.SubscribeID, rec.Title, "还原原始站点与规则组", "管理员触发一键还原")
+		p.recordAudit(ctx, "正式", rec.SubscribeID, rec.Title, "还原原始站点、规则组与过滤规则", "管理员触发一键还原")
 	}
 	_ = p.store.ClearRoutes(ctx)
 	return restored, nil
@@ -1158,7 +1409,14 @@ func recordWatchSighting(rec *RouteRecord, mc matchedCandidate, cfg Config, now 
 }
 
 func matchTorrentToSubscribe(sub *SubscribeRecord, meta *MediaMeta, tor TorrentResource) []string {
-	if sub == nil || tor.Seeders <= 0 || strings.TrimSpace(tor.Title) == "" {
+	return matchTorrentToSubscribeOpts(sub, meta, tor, false)
+}
+
+func matchTorrentToSubscribeOpts(sub *SubscribeRecord, meta *MediaMeta, tor TorrentResource, allowZeroSeeders bool) []string {
+	if sub == nil || strings.TrimSpace(tor.Title) == "" {
+		return nil
+	}
+	if !allowZeroSeeders && tor.Seeders <= 0 {
 		return nil
 	}
 	subIMDB := strings.ToLower(strings.TrimSpace(sub.IMDBID))

@@ -157,6 +157,21 @@ func (m *mockHostAPI) UpdateSubscribe(_ context.Context, id int64, patch map[str
 				s.FilterGroups = append([]string(nil), gs...)
 			}
 		}
+		if v, ok := patch["resolution"].(string); ok {
+			s.Resolution = v
+		}
+		if v, ok := patch["quality"].(string); ok {
+			s.Quality = v
+		}
+		if v, ok := patch["effect"].(string); ok {
+			s.Effect = v
+		}
+		if v, ok := patch["include"].(string); ok {
+			s.Include = v
+		}
+		if v, ok := patch["exclude"].(string); ok {
+			s.Exclude = v
+		}
 	}
 	return nil
 }
@@ -1348,5 +1363,571 @@ func TestFetchMediaFromMPReusesHostMetadata(t *testing.T) {
 
 	if mpCalls != 3 || tmdbCalls != 0 {
 		t.Fatalf("expected 3 MP calls and 0 external TMDB calls, got mp=%d tmdb=%d", mpCalls, tmdbCalls)
+	}
+}
+
+func TestRuleFallbackTwoStageMovie4KSDRThen1080P(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[897] = &SubscribeRecord{
+		ID:            897,
+		Name:          "双喜",
+		Year:          "2026",
+		Type:          "电影",
+		MediaCategory: "华语电影",
+		State:         "R",
+		Sites:         []int64{9},
+		Resolution:    "4K|2160p|x2160",
+		Include:       "HDR|HDR10|DoVi|Dolby.?Vision|\\bDV\\b",
+		Date:          "2026-12-10 10:00:00",
+	}
+	mock.metas[897] = &MediaMeta{
+		Type:        "电影",
+		Title:       "双喜",
+		Aliases:     []string{"Double Happiness"},
+		ReleaseDate: "2026-11-01",
+	}
+	mock.pkHandler = func(_ string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i := range cands {
+			out[i] = RuleTestResult{Index: i, Passed: true}
+		}
+		return out
+	}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleTwoStage = true
+	p.cfg.RuleWaitHoursMovie = 72
+	p.cfg.RuleSyncFullSites = true
+
+	// 1. T=0 发现 4K SDR（通过 MP 底层规则与 4K，但不含 HDR），开始 Stage 1 倒计时
+	mock.feeds[2] = []TorrentResource{
+		{Title: "Double Happiness 2026 2160p NF WEB-DL H.265-CHDWEB", Description: "双喜", Seeders: 15},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	if mock.subs[897].Include == "" || mock.subs[897].Resolution == "" {
+		t.Fatalf("should stay strict before 72h, got res=%q inc=%q", mock.subs[897].Resolution, mock.subs[897].Include)
+	}
+
+	// 2. T+73h 满期：先降级到 Stage 1（清空 Include 放宽 HDR，保留 4K），并同步放开全站 + 触发补搜
+	p.nowFunc = func() time.Time { return t0.Add(73 * time.Hour) }
+	mock.feeds[2] = nil
+	stats2, err := p.RunTick(context.Background(), true)
+	if err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if stats2.RuleDegradesApplied != 1 {
+		t.Fatalf("expected 1 rule degrade applied, got %d", stats2.RuleDegradesApplied)
+	}
+	if mock.subs[897].Include != "" || mock.subs[897].Resolution != "4K|2160p|x2160" {
+		t.Fatalf("expected Stage 1 (keep 4K, clear include), got res=%q inc=%q", mock.subs[897].Resolution, mock.subs[897].Include)
+	}
+	if len(mock.subs[897].Sites) != 0 {
+		t.Fatalf("expected full sites synced on degrade, got %v", mock.subs[897].Sites)
+	}
+	if len(mock.forceSearch) == 0 {
+		t.Fatalf("expected force search triggered on rule degrade")
+	}
+
+	// 3. 若 Stage 1 下仍未完成，T+74h 发现 1080P，再等 72h (T+147h) 降级至 Stage 2（清空 4K 退回 MP 底层规则）
+	p.nowFunc = func() time.Time { return t0.Add(74 * time.Hour) }
+	mock.feeds[4] = []TorrentResource{
+		{Title: "Double Happiness 2026 1080p BluRay x265-CHD", Description: "双喜", Seeders: 20},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick3 failed: %v", err)
+	}
+	if mock.subs[897].Resolution == "" {
+		t.Fatalf("should remain Stage 1 before Stage 2 wait elapsed")
+	}
+
+	p.nowFunc = func() time.Time { return t0.Add(147 * time.Hour) }
+	mock.feeds[4] = nil
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick4 failed: %v", err)
+	}
+	if mock.subs[897].Resolution != "" || mock.subs[897].Include != "" {
+		t.Fatalf("expected Stage 2 (both resolution & include cleared), got res=%q inc=%q", mock.subs[897].Resolution, mock.subs[897].Include)
+	}
+}
+
+func TestRuleFallbackDirectStage2AndKeepExclude(t *testing.T) {
+	mock := newMockHostAPI()
+	// 场景 A：电影 4K + HDR 压根没有 4K SDR，仅出现 1080P，应满 72h 直降 Stage 2
+	mock.subs[851] = &SubscribeRecord{
+		ID:            851,
+		Name:          "导火线",
+		Year:          "2026",
+		Type:          "电影",
+		MediaCategory: "外语电影",
+		State:         "R",
+		Sites:         []int64{9},
+		Resolution:    "4K|2160p|x2160",
+		Include:       "HDR|HDR10",
+		Date:          "2026-12-01 00:00:00",
+	}
+	mock.metas[851] = &MediaMeta{Type: "电影", Title: "导火线", Aliases: []string{"Fuze"}, ReleaseDate: "2026-10-01"}
+
+	// 场景 B：国产剧 4K + Exclude(HDR|60FPS)，默认保留 Exclude；仅 1080P SDR 可触发降级，1080P 60FPS 被 Exclude 拦截不触发
+	cnExc := "(?i)(?:HDR|60FPS|高码)"
+	mock.subs[901] = &SubscribeRecord{
+		ID:            901,
+		Name:          "测试国产剧",
+		Year:          "2026",
+		Type:          "电视剧",
+		Season:        intPtr(1),
+		MediaCategory: "国产剧",
+		State:         "R",
+		Sites:         []int64{9},
+		Resolution:    "4K|2160p|x2160",
+		Exclude:       cnExc,
+		LackEpisode:   10,
+		Date:          "2026-12-01 00:00:00",
+	}
+	mock.metas[901] = &MediaMeta{Type: "电视剧", Title: "测试国产剧", Status: "Returning Series"}
+	mock.pkHandler = func(_ string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i := range cands {
+			out[i] = RuleTestResult{Index: i, Passed: true}
+		}
+		return out
+	}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleTwoStage = true
+	p.cfg.RuleWaitHoursMovie = 72
+	p.cfg.RuleWaitHoursTV = 24
+
+	// 观众站同时出现：导火线 1080P、国产剧 E01 1080P 60FPS（应被 exclude 拦住）
+	mock.feeds[9] = []TorrentResource{
+		{Title: "Fuze 2026 1080p BluRay x265-CHD", Description: "导火线 [中字]", Seeders: 12},
+		{Title: "测试国产剧 S01E01 1080p 60FPS HDR WEB-DL", Description: "第1集", Seeders: 12},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+
+	// T+25h：国产剧因为只有 60FPS（撞 exclude），不应降级
+	p.nowFunc = func() time.Time { return t0.Add(25 * time.Hour) }
+	mock.feeds[9] = nil
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if mock.subs[901].Resolution != "4K|2160p|x2160" || mock.subs[901].Exclude != cnExc {
+		t.Fatalf("cn tv should not degrade on excluded 60fps torrent: res=%q exc=%q", mock.subs[901].Resolution, mock.subs[901].Exclude)
+	}
+
+	// 现在放出正常的 1080P SDR 国产剧，再等 25h；同时 T+73h 导火线应直接降级至 Stage 2
+	mock.feeds[9] = []TorrentResource{
+		{Title: "测试国产剧 S01E01 1080p WEB-DL H.265-ADWeb", Description: "第1集", Seeders: 20},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick3 failed: %v", err)
+	}
+
+	p.nowFunc = func() time.Time { return t0.Add(73 * time.Hour) }
+	mock.feeds[9] = nil
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick4 failed: %v", err)
+	}
+	if mock.subs[851].Resolution != "" || mock.subs[851].Include != "" {
+		t.Fatalf("expected movie 851 direct Stage 2, got res=%q inc=%q", mock.subs[851].Resolution, mock.subs[851].Include)
+	}
+	if mock.subs[901].Resolution != "" || mock.subs[901].Exclude != cnExc {
+		t.Fatalf("expected cn tv 901 clear resolution while keeping exclude, got res=%q exc=%q", mock.subs[901].Resolution, mock.subs[901].Exclude)
+	}
+}
+
+func TestRuleFallbackStrictTorrentBlocksDegrade(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[1001] = &SubscribeRecord{
+		ID:            1001,
+		Name:          "凡人修仙传",
+		Year:          "2020",
+		Type:          "电视剧",
+		Season:        intPtr(1),
+		MediaCategory: "国漫",
+		State:         "R",
+		Sites:         []int64{9},
+		Resolution:    "4K|2160p|x2160",
+		LackEpisode:   5,
+		Date:          "2026-01-01 00:00:00",
+	}
+	mock.metas[1001] = &MediaMeta{Type: "电视剧", Title: "凡人修仙传", Status: "Returning Series"}
+	mock.pkHandler = func(_ string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i := range cands {
+			out[i] = RuleTestResult{Index: i, Passed: true}
+		}
+		return out
+	}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleWaitHoursTV = 24
+
+	// T=0 先出 1080P，挂起倒计时
+	mock.feeds[9] = []TorrentResource{
+		{Title: "凡人修仙传 S01E206 1080p WEB-DL-ADWeb", Seeders: 10},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+
+	// T+2h 观众站出了 4K 严规资源，必须立刻清掉 E206 降级线索，哪怕之后过了 30h 也绝不误降级
+	p.nowFunc = func() time.Time { return t0.Add(2 * time.Hour) }
+	mock.feeds[9] = []TorrentResource{
+		{Title: "凡人修仙传 S01E206 2160p WEB-DL H.265-ADWeb", Seeders: 15},
+	}
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	p.nowFunc = func() time.Time { return t0.Add(30 * time.Hour) }
+	mock.feeds[9] = nil
+	if _, err := p.RunTick(context.Background(), true); err != nil {
+		t.Fatalf("tick3 failed: %v", err)
+	}
+	if mock.subs[1001].Resolution != "4K|2160p|x2160" {
+		t.Fatalf("strict 4K torrent should block downgrade, got res=%q", mock.subs[1001].Resolution)
+	}
+}
+
+func TestRuleFallbackSmartReclaimAndLockAfterConsecEps(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[1006] = &SubscribeRecord{
+		ID:                1006,
+		Name:              "择日飞升",
+		Year:              "2026",
+		Type:              "电视剧",
+		Season:            intPtr(1),
+		MediaCategory:     "国漫",
+		State:             "R",
+		Sites:             []int64{9},
+		Resolution:        "4K|2160p|x2160",
+		LackEpisode:       10,
+		CompletedEpisodes: []int{1, 2, 3},
+		Date:              "2026-12-01 00:00:00",
+	}
+	mock.metas[1006] = &MediaMeta{Type: "电视剧", Title: "择日飞升", Status: "Returning Series"}
+	mock.pkHandler = func(_ string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i := range cands {
+			out[i] = RuleTestResult{Index: i, Passed: true}
+		}
+		return out
+	}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleWaitHoursTV = 24
+	p.cfg.RuleLockAfterConsecEps = 2
+	p.cfg.RuleSyncFullSites = true
+
+	// 第 1 次降级：E04 出现 1080P → 25h 后降级 + 全站
+	mock.feeds[2] = []TorrentResource{{Title: "择日飞升 S01E04 1080p WEB-DL-UBWEB", Seeders: 10}}
+	_, _ = p.RunTick(context.Background(), true)
+	p.nowFunc = func() time.Time { return t0.Add(25 * time.Hour) }
+	mock.feeds[2] = nil
+	_, _ = p.RunTick(context.Background(), true)
+	if mock.subs[1006].Resolution != "" || len(mock.subs[1006].Sites) != 0 {
+		t.Fatalf("E04 should degrade + open full sites, got res=%q sites=%v", mock.subs[1006].Resolution, mock.subs[1006].Sites)
+	}
+
+	// E04 入库 → 必须自动收回 4K 严规 + Tier 1 观众站，ConsecDegradedEps=1
+	mock.subs[1006].CompletedEpisodes = []int{1, 2, 3, 4}
+	p.nowFunc = func() time.Time { return t0.Add(26 * time.Hour) }
+	_, _ = p.RunTick(context.Background(), false)
+	if mock.subs[1006].Resolution != "4K|2160p|x2160" || !sameInt64Set(mock.subs[1006].Sites, []int64{9}) {
+		t.Fatalf("after E04 completed, should reclaim 4K + Tier 1, got res=%q sites=%v", mock.subs[1006].Resolution, mock.subs[1006].Sites)
+	}
+	rec, _ := p.store.GetRoute(context.Background(), 1006)
+	if rec.ConsecDegradedEps != 1 || rec.RuleLockedStage != RuleTierStrict {
+		t.Fatalf("expected consec=1 unlocked, got consec=%d locked=%v", rec.ConsecDegradedEps, rec.RuleLockedStage)
+	}
+
+	// E05 在严规下正常入库 → 计数应清零！
+	mock.subs[1006].CompletedEpisodes = []int{1, 2, 3, 4, 5}
+	p.nowFunc = func() time.Time { return t0.Add(27 * time.Hour) }
+	_, _ = p.RunTick(context.Background(), false)
+	rec, _ = p.store.GetRoute(context.Background(), 1006)
+	if rec.ConsecDegradedEps != 0 {
+		t.Fatalf("expected consec reset to 0 after strict E05, got %d", rec.ConsecDegradedEps)
+	}
+
+	// 连续两集（E06、E07）均降级入库 → 自动锁定 Stage 2，不再收回严规！
+	curT := t0.Add(30 * time.Hour)
+	for _, ep := range []int{6, 7} {
+		p.nowFunc = func() time.Time { return curT }
+		mock.feeds[2] = []TorrentResource{{Title: "择日飞升 S01E0" + string(rune('0'+ep)) + " 1080p WEB-DL-UBWEB", Seeders: 10}}
+		_, _ = p.RunTick(context.Background(), true)
+		curT = curT.Add(25 * time.Hour)
+		p.nowFunc = func() time.Time { return curT }
+		mock.feeds[2] = nil
+		_, _ = p.RunTick(context.Background(), true)
+		mock.subs[1006].CompletedEpisodes = append(mock.subs[1006].CompletedEpisodes, ep)
+		curT = curT.Add(1 * time.Hour)
+		p.nowFunc = func() time.Time { return curT }
+		_, _ = p.RunTick(context.Background(), false)
+	}
+	rec, _ = p.store.GetRoute(context.Background(), 1006)
+	if rec.RuleLockedStage != RuleTierMPBase || rec.ConsecDegradedEps != 2 {
+		t.Fatalf("expected locked at Stage 2 after 2 consec degrades, got locked=%v consec=%d", rec.RuleLockedStage, rec.ConsecDegradedEps)
+	}
+	if mock.subs[1006].Resolution != "" {
+		t.Fatalf("locked subscription should stay degraded, got res=%q", mock.subs[1006].Resolution)
+	}
+}
+
+func TestRuleFallbackOldResourceFastDegradeFromDecisions(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[2001] = &SubscribeRecord{
+		ID:            2001,
+		Name:          "经典老电影",
+		Year:          "2010",
+		Type:          "电影",
+		MediaCategory: "外语电影",
+		State:         "R",
+		Sites:         []int64{},
+		Resolution:    "4K|2160p|x2160",
+		Date:          "2026-12-01 00:00:00",
+	}
+	mock.metas[2001] = &MediaMeta{Type: "电影", Title: "经典老电影", Aliases: []string{"Old Classic"}, ReleaseDate: "2010-05-01"}
+
+	// 默认 PK 拦截无中字生肉，仅放行含中字
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleOldWaitHours = 2
+	p.cfg.RuleOldMinBlockedRounds = 2
+	p.cfg.OldMinSeedersProfile = ""
+
+	// 1. 仅 1 轮拦截（且包含生肉 + 合规中字 1080P，seeders=0 缺省）→ 轮次不足 2 轮，不降级
+	mock.decisions[2001] = &DecisionSummary{
+		Rounds: []DecisionRound{
+			{
+				Timestamp: t0.Add(-5 * time.Hour).Format(time.RFC3339),
+				Candidates: []DecisionCandidate{
+					{Title: "Old Classic 2010 1080p BluRay", Description: "no sub", SiteName: "彩虹岛", SiteDomain: "ptchdbits.co", Outcome: "rejected_l1", Reason: "不满足订阅分辨率条件 (4K|2160p|x2160)"},
+					{Title: "Old Classic 2010 1080p BluRay", Description: "经典老电影 [中字]", SiteName: "彩虹岛", SiteDomain: "ptchdbits.co", Outcome: "rejected_l1", Reason: "不满足订阅分辨率条件 (4K|2160p|x2160)"},
+				},
+			},
+		},
+	}
+	if _, err := p.RunTick(context.Background(), false); err != nil {
+		t.Fatalf("tick1 failed: %v", err)
+	}
+	if mock.subs[2001].Resolution != "4K|2160p|x2160" {
+		t.Fatalf("should wait for 2 blocked rounds, got res=%q", mock.subs[2001].Resolution)
+	}
+
+	// 2. 第 2 轮拦截出现且最早拦截已超过 2h → 快速降级！
+	mock.decisions[2001].Rounds = append(mock.decisions[2001].Rounds, DecisionRound{
+		Timestamp: t0.Add(-1 * time.Hour).Format(time.RFC3339),
+		Candidates: []DecisionCandidate{
+			{Title: "Old Classic 2010 1080p BluRay", Description: "经典老电影 [中字]", SiteName: "天空", SiteDomain: "hdsky.me", Outcome: "rejected_l1", Reason: "不满足订阅分辨率条件 (4K|2160p|x2160)"},
+		},
+	})
+	if _, err := p.RunTick(context.Background(), false); err != nil {
+		t.Fatalf("tick2 failed: %v", err)
+	}
+	if mock.subs[2001].Resolution != "" {
+		t.Fatalf("expected old movie fast degraded after 2 rounds + >2h, got res=%q", mock.subs[2001].Resolution)
+	}
+}
+
+func TestRuleFallbackIndependentDryRunIsolatesLiveSites(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[3001] = &SubscribeRecord{
+		ID:            3001,
+		Name:          "测试隔离电影",
+		Year:          "2026",
+		Type:          "电影",
+		MediaCategory: "华语电影",
+		State:         "R",
+		Sites:         []int64{}, // 初始全站，站点梯队正式模式应将其收紧到 Tier 1 [9]
+		Resolution:    "4K|2160p|x2160",
+		Date:          "2026-12-01 00:00:00",
+	}
+	mock.metas[3001] = &MediaMeta{Type: "电影", Title: "测试隔离电影", ReleaseDate: "2026-11-01"}
+	mock.pkHandler = func(_ string, cands []RuleTestCandidate) []RuleTestResult {
+		out := make([]RuleTestResult, len(cands))
+		for i := range cands {
+			out[i] = RuleTestResult{Index: i, Passed: true}
+		}
+		return out
+	}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	mock.decisions[3001] = &DecisionSummary{
+		Rounds: []DecisionRound{
+			{
+				Timestamp: t0.Add(-100 * time.Hour).Format(time.RFC3339),
+				Candidates: []DecisionCandidate{
+					{Title: "测试隔离电影 2026 1080p WEB-DL", SiteName: "馒头", SiteDomain: "m-team.cc", Outcome: "rejected_l1", Reason: "不满足订阅分辨率条件 (4K|2160p|x2160)"},
+				},
+			},
+		},
+	}
+
+	p := newTestPlugin(mock, t0, false) // 站点梯队：正式模式
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = true // 规则降级：独立观察模式！
+	p.cfg.RuleSyncFullSites = true
+
+	stats, err := p.RunTick(context.Background(), false)
+	if err != nil {
+		t.Fatalf("tick failed: %v", err)
+	}
+	// 站点梯队应正常把追新电影锁到 Tier 1 [9]（不被规则观察模式同步放开全站干扰！）
+	if !sameInt64Set(mock.subs[3001].Sites, []int64{9}) {
+		t.Fatalf("live site router should lock chasing movie to Tier 1 [9], got %v", mock.subs[3001].Sites)
+	}
+	// 规则降级观察模式绝不能改动 resolution，但应记录拟议数
+	if mock.subs[3001].Resolution != "4K|2160p|x2160" {
+		t.Fatalf("rule dry run must not mutate resolution, got %q", mock.subs[3001].Resolution)
+	}
+	if stats.RuleDegradesPlanned != 1 || stats.RuleDegradesApplied != 0 {
+		t.Fatalf("expected planned=1 applied=0, got planned=%d applied=%d", stats.RuleDegradesPlanned, stats.RuleDegradesApplied)
+	}
+}
+
+func TestRuleFallbackLegacyKVUpgradeRestoreAndOverride(t *testing.T) {
+	mock := newMockHostAPI()
+	mock.subs[4001] = &SubscribeRecord{
+		ID:            4001,
+		Name:          "升级兼容综艺",
+		Year:          "2026",
+		Type:          "电视剧",
+		Season:        intPtr(1),
+		MediaCategory: "综艺",
+		State:         "R",
+		Sites:         []int64{9},
+		Resolution:    "4K|2160p|x2160",
+		Include:       "(HHWEB|ADWeb正片)",
+		LackEpisode:   5,
+	}
+	mock.metas[4001] = &MediaMeta{Type: "电视剧", Title: "升级兼容综艺", Status: "Returning Series"}
+
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local)
+	p := newTestPlugin(mock, t0, false)
+	p.cfg.RuleFallbackEnabled = true
+	p.cfg.RuleFallbackDryRun = false
+	p.cfg.RuleKeepIncludeCategories = "综艺"
+
+	// 模拟 v1.0.7 遗留 KV：BaselineSaved=true 但无 RuleBaselineSaved
+	_ = p.store.UpdateRoutes(context.Background(), func(m map[string]*RouteRecord) bool {
+		m["4001"] = &RouteRecord{
+			SubscribeID:   4001,
+			Title:         "升级兼容综艺",
+			Type:          "电视剧",
+			BaselineSaved: true,
+			OrigSites:     []int64{9, 12},
+			AppliedTier:   Tier1,
+			AppliedSites:  []int64{9},
+			Managed:       true,
+		}
+		return true
+	})
+
+	// 首次巡检应无损采集 4K + Include 基线，绝不能清空原规则
+	if _, err := p.RunTick(context.Background(), false); err != nil {
+		t.Fatalf("tick failed: %v", err)
+	}
+	if mock.subs[4001].Resolution != "4K|2160p|x2160" || mock.subs[4001].Include != "(HHWEB|ADWeb正片)" {
+		t.Fatalf("legacy upgrade must preserve existing rules, got res=%q inc=%q", mock.subs[4001].Resolution, mock.subs[4001].Include)
+	}
+
+	// 手动切到 Stage 2：因为配置了 RuleKeepIncludeCategories="综艺"，应只清空 resolution，保留 include！
+	if _, err := p.OverrideSubscribeRule(context.Background(), 4001, 3); err != nil {
+		t.Fatalf("override failed: %v", err)
+	}
+	if mock.subs[4001].Resolution != "" || mock.subs[4001].Include != "(HHWEB|ADWeb正片)" {
+		t.Fatalf("variety should keep include when degrading, got res=%q inc=%q", mock.subs[4001].Resolution, mock.subs[4001].Include)
+	}
+	// 且同步放开站点池受原站点池 [9,12] 约束
+	if !sameInt64Set(mock.subs[4001].Sites, []int64{9, 12}) {
+		t.Fatalf("expected synced sites capped to orig pool [9,12], got %v", mock.subs[4001].Sites)
+	}
+
+	// 仅还原规则降级：恢复 4K，且不影响站点路由记录
+	cnt, err := p.RestoreAllRuleBaselines(context.Background())
+	if err != nil || cnt != 1 {
+		t.Fatalf("restore rules failed: cnt=%d err=%v", cnt, err)
+	}
+	if mock.subs[4001].Resolution != "4K|2160p|x2160" {
+		t.Fatalf("expected resolution restored, got %q", mock.subs[4001].Resolution)
+	}
+	if _, ok := p.store.GetRoute(context.Background(), 4001); !ok {
+		t.Fatalf("restore-rules must keep route record intact")
+	}
+}
+
+func TestRuleFallbackUISchemaAndConfigParse(t *testing.T) {
+	mock := newMockHostAPI()
+	p := newTestPlugin(mock, time.Now(), false)
+
+	// 1. UI 应包含 rule_tab 与 rule_relax_fields multiselect
+	schema, err := p.UISchema(context.Background())
+	if err != nil {
+		t.Fatalf("UISchema failed: %v", err)
+	}
+	foundRuleTab := false
+	foundRuleFields := false
+	for _, tab := range schema.Tabs {
+		if tab.ID == "rule_tab" {
+			foundRuleTab = true
+		}
+		if tab.ID == "config_tab" {
+			for _, sec := range tab.Sections {
+				if sec.ID == "sec_rule_fallback" {
+					for _, f := range sec.Fields {
+						if f.Key == "rule_relax_fields" && f.Type == "multiselect" && len(f.Options) == 5 {
+							foundRuleFields = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if !foundRuleTab || !foundRuleFields {
+		t.Fatalf("expected rule_tab=%v and multiselect rule_relax_fields=%v", foundRuleTab, foundRuleFields)
+	}
+
+	// 2. POST /config 支持 multiselect 数组并自动过滤非法字段
+	body, _ := json.Marshal(map[string]any{
+		"rule_fallback_enabled":        true,
+		"rule_fallback_dry_run":        false,
+		"rule_relax_fields":            []string{"resolution", "include", "invalid_field", "RESOLUTION"},
+		"rule_wait_hours_tv":           36,
+		"rule_keep_include_categories": "综艺",
+	})
+	resp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/config",
+		Method: http.MethodPost,
+		Body:   body,
+	})
+	var apiResp pluginsdk.APIResponse
+	if err := json.Unmarshal(resp.Body, &apiResp); err != nil || !apiResp.Success {
+		t.Fatalf("POST /config failed: %s", string(resp.Body))
+	}
+	if p.cfg.RuleRelaxFields != "resolution,include" || p.cfg.RuleWaitHoursTV != 36 || p.cfg.RuleKeepIncludeCategories != "综艺" {
+		t.Fatalf("unexpected parsed rule config: %+v", p.cfg)
+	}
+	uiCfg := p.uiConfigMap(context.Background())
+	rf, ok := uiCfg["rule_relax_fields"].([]string)
+	if !ok || strings.Join(rf, ",") != "resolution,include" {
+		t.Fatalf("expected uiConfigMap rule_relax_fields=[resolution include], got %#v", uiCfg["rule_relax_fields"])
 	}
 }

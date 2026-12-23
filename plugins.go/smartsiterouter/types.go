@@ -3,7 +3,7 @@ package main
 const (
 	pluginID      = "SmartSiteRouter"
 	pluginName    = "智能梯队选站"
-	pluginVersion = "1.0.7"
+	pluginVersion = "1.1.0"
 
 	defaultMPAPIURL  = "http://127.0.0.1:13000"
 	defaultTMDBBase  = "https://api.themoviedb.org/3"
@@ -45,6 +45,37 @@ func (t TierLevel) Label() string {
 	default:
 		return "未分配"
 	}
+}
+
+// RuleTierLevel 表示资源规则梯队降级档位。
+type RuleTierLevel int
+
+const (
+	RuleTierStrict   RuleTierLevel = 0 // Stage 0：原始订阅填充规则（严格）
+	RuleTierRelaxAux RuleTierLevel = 1 // Stage 1：放宽附加严规（include/effect/quality），保留分辨率（4K）
+	RuleTierMPBase   RuleTierLevel = 2 // Stage 2：退回 MP 底层规则（清空允许降级的订阅字段）
+)
+
+func (r RuleTierLevel) Label() string {
+	switch r {
+	case RuleTierStrict:
+		return "Stage 0 (订阅严规)"
+	case RuleTierRelaxAux:
+		return "Stage 1 (放宽附加/保分辨率)"
+	case RuleTierMPBase:
+		return "Stage 2 (MP 底层规则)"
+	default:
+		return "未知"
+	}
+}
+
+// SubRuleSnapshot 保存单条订阅的 5 个订阅级过滤字段快照，用于无损基线与增量比对。
+type SubRuleSnapshot struct {
+	Resolution string `json:"resolution,omitempty"`
+	Quality    string `json:"quality,omitempty"`
+	Effect     string `json:"effect,omitempty"`
+	Include    string `json:"include,omitempty"`
+	Exclude    string `json:"exclude,omitempty"`
 }
 
 // SiteInfo 表示 MP 站点摘要信息。
@@ -157,11 +188,17 @@ type DecisionRound struct {
 }
 
 type DecisionCandidate struct {
-	Title   string              `json:"title,omitempty"`
-	Seeders int                 `json:"seeders,omitempty"`
-	Outcome string              `json:"outcome,omitempty"`
-	Reason  string              `json:"reason,omitempty"`
-	Traces  []FilterTraceRecord `json:"traces,omitempty"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description,omitempty"`
+	SiteName    string              `json:"site_name,omitempty"`
+	SiteDomain  string              `json:"site_domain,omitempty"`
+	Size        int64               `json:"size,omitempty"`
+	Seeders     int                 `json:"seeders,omitempty"`
+	Episodes    []int               `json:"episodes,omitempty"`
+	Outcome     string              `json:"outcome,omitempty"`
+	Reason      string              `json:"reason,omitempty"`
+	TierName    string              `json:"tier_name,omitempty"`
+	Traces      []FilterTraceRecord `json:"traces,omitempty"`
 }
 
 type FilterTraceRecord struct {
@@ -224,6 +261,20 @@ type EpisodeWatch struct {
 	Tier2EnteredAt int64  `json:"tier2_entered_at,omitempty"`
 }
 
+// RuleWatch 记录某个缺失集（或电影）符合 MP 底层规则但不满足订阅严规的兜底资源出现线索。
+type RuleWatch struct {
+	Key             string `json:"key"` // "movie" | "season" | "E05"
+	Episode         int    `json:"episode,omitempty"`
+	Stage1FirstSeen int64  `json:"stage1_first_seen,omitempty"`
+	Stage1Site      string `json:"stage1_site,omitempty"`
+	Stage1Title     string `json:"stage1_title,omitempty"`
+	Stage1EnteredAt int64  `json:"stage1_entered_at,omitempty"`
+	Stage2FirstSeen int64  `json:"stage2_first_seen,omitempty"`
+	Stage2Site      string `json:"stage2_site,omitempty"`
+	Stage2Title     string `json:"stage2_title,omitempty"`
+	BlockedRounds   int    `json:"blocked_rounds,omitempty"`
+}
+
 // RouteRecord 持久化单条订阅的路由状态与原始配置基线。
 type RouteRecord struct {
 	SubscribeID int64     `json:"subscribe_id"`
@@ -259,6 +310,24 @@ type RouteRecord struct {
 	// 老资源前置做种规则状态
 	MinSeedersAppliedAt int64 `json:"min_seeders_applied_at,omitempty"`
 	OldFallbackRelaxed  bool  `json:"old_fallback_relaxed,omitempty"`
+
+	// 资源规则梯队降级基线与状态（独立标志位，无损兼容旧版 KV 记录）
+	RuleBaselineSaved    bool                     `json:"rule_baseline_saved,omitempty"`
+	OrigRules            SubRuleSnapshot          `json:"orig_rules,omitempty"`
+	AppliedRuleStage     RuleTierLevel            `json:"applied_rule_stage,omitempty"`
+	AppliedRules         SubRuleSnapshot          `json:"applied_rules,omitempty"`
+	PlannedRuleStage     RuleTierLevel            `json:"planned_rule_stage,omitempty"`
+	PlannedRules         SubRuleSnapshot          `json:"planned_rules,omitempty"`
+	RuleStatusNote       string                   `json:"rule_status_note,omitempty"`
+	RuleNextTransitionAt int64                    `json:"rule_next_transition_at,omitempty"`
+	ManualOverrideRule   int                      `json:"manual_override_rule,omitempty"` // 0=自动, 1=强制严规, 2=强制Stage1, 3=强制MP底层
+	LastAuditedRuleSig   string                   `json:"last_audited_rule_sig,omitempty"`
+	RuleWatches          map[string]*RuleWatch    `json:"rule_watches,omitempty"`
+	RuleDegradedKeys     map[string]RuleTierLevel `json:"rule_degraded_keys,omitempty"`
+	RuleLastSeenDoneEps  []int                    `json:"rule_last_seen_done_eps,omitempty"`
+	RuleDoneSeeded       bool                     `json:"rule_done_seeded,omitempty"`
+	ConsecDegradedEps    int                      `json:"consec_degraded_eps,omitempty"`
+	RuleLockedStage      RuleTierLevel            `json:"rule_locked_stage,omitempty"`
 
 	Managed   bool  `json:"managed"`
 	UpdatedAt int64 `json:"updated_at"`
