@@ -3,9 +3,9 @@ runtime: binary
 id: AutoSignIn
 storage_namespace: AutoSignIn
 name: 站点自动签到
-version: 1.0.5
-min_core_version: "1.0.0"
-description: 定时自动执行 PT 站点签到与模拟登录保活，支持直接从本地 CookieCloud 自动解密同步最新站点 Cookie，原生适配 NexusPHP、M-Team、猫站、彩虹岛、天空、观众、憨憨、青蛙等站点（移植自 thsrite/MoviePilot-Plugins）。
+version: 1.0.6
+min_core_version: "1.0.4"
+description: 定时自动执行 PT 站点签到与模拟登录保活，优先通过宿主受控 SiteFetch 复用主程序站点 Cookie/UA/代理（凭据永不出宿主），异常时自动回退 CookieCloud 与手工 Cookie，原生适配 NexusPHP、M-Team、猫站、彩虹岛、天空、观众、憨憨、青蛙等站点（移植自 thsrite/MoviePilot-Plugins）。
 author: ShowMak3r19 (port of thsrite)
 author_url: https://github.com/thsrite/MoviePilot-Plugins
 label: 站点,签到,保活,PT
@@ -18,6 +18,7 @@ permissions:
   - config:read
   - config:write
   - site:read
+  - site:fetch
   - notify:send
 resources:
   max_memory_mb: 256
@@ -30,7 +31,7 @@ cron_jobs:
     name: 站点自动签到与保活
     expr: "30 8 * * *"
     action: /run
-    description: 定时通过本地 CookieCloud 获取 Cookie 并签到与登录保活
+    description: 优先复用宿主站点 Cookie 并支持 CookieCloud 兜底执行签到与登录保活
 sidebar_nav:
   - nav_key: main
     title: 站点自动签到

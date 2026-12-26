@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 func TestIsLoginRequired(t *testing.T) {
@@ -211,7 +216,7 @@ func TestSignCHDBits_UnconfirmedMustFailNotFakeSuccess(t *testing.T) {
 
 	// Verify executeTargetSite also keeps ok=false even when DoLog=true
 	target := &targetSite{Name: "彩虹岛", Domain: "ptchdbits.co", URL: srv.URL, DoSign: true, DoLog: true}
-	okExec, mode, detailExec := executeTargetSite(context.Background(), srv.Client(), target, "c_secure_uid=1", Config{UserAgent: "UA"}, nil)
+	okExec, mode, detailExec := executeTargetSite(context.Background(), nil, srv.Client(), target, "c_secure_uid=1", Config{UserAgent: "UA"}, nil)
 	if okExec || mode != "签到" || !strings.Contains(detailExec, "已保活，但签到未完成") {
 		t.Fatalf("expected executeTargetSite to keep failure and annotate keep-alive, got ok=%v mode=%q detail=%q", okExec, mode, detailExec)
 	}
@@ -346,10 +351,139 @@ func TestShouldRetryFailure(t *testing.T) {
 	if shouldRetryFailure("Cookie 已失效（页面要求登录）", re) {
 		t.Fatal("must not retry expired cookie")
 	}
+	if shouldRetryFailure("宿主拒绝访问：插件未声明所需权限", re) {
+		t.Fatal("must not retry host permission denied")
+	}
 	if !shouldRetryFailure("彩虹岛签到失败：提交后回读未确认已签到", re) {
 		t.Fatal("should retry failure matching retry_keyword")
 	}
 	if !shouldRetryFailure("context deadline exceeded (Client.Timeout)", nil) {
 		t.Fatal("should retry timeout")
+	}
+}
+
+func startMockUDSHost(t *testing.T, handler http.Handler) *pluginsdk.HostClient {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "mp-host.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	return pluginsdk.NewHostClient(sock, "test-token")
+}
+
+func TestExecuteTargetSite_PrefersHostSiteFetch_CHDBitsAndHDSky(t *testing.T) {
+	var chdSigned atomic.Bool
+	var sawPostWantSkip atomic.Bool
+
+	host := startMockUDSHost(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/host/v1/sites/fetch" {
+			http.NotFound(w, r)
+			return
+		}
+		var req pluginsdk.SiteFetchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch req.SiteID {
+		case 4: // CHDBits
+			if req.URL != "/bakatest.php" {
+				t.Errorf("unexpected CHDBits path: %q", req.URL)
+			}
+			if req.Method == http.MethodGet {
+				body := `<html><body><a href="logout.php">退出</a><form action="/bakatest.php" method="post"><input type="hidden" name="questionid" value="562" /><input type="checkbox" name="choice[]" value="4" /><input type="submit" name="wantskip" value="不会" /></form></body></html>`
+				if chdSigned.Load() {
+					body = `<html><body><a href="logout.php">退出</a><p>今天已经签过到了，明天再来吧！</p></body></html>`
+				}
+				_ = json.NewEncoder(w).Encode(pluginsdk.SiteFetchResponse{
+					StatusCode: 200,
+					FinalURL:   "https://ptchdbits.co/bakatest.php",
+					Body:       body,
+				})
+				return
+			}
+			if req.Method == http.MethodPost {
+				vals, _ := url.ParseQuery(req.Body)
+				if vals.Get("questionid") == "562" && vals.Get("wantskip") == "不会" {
+					sawPostWantSkip.Store(true)
+					chdSigned.Store(true)
+				}
+				_ = json.NewEncoder(w).Encode(pluginsdk.SiteFetchResponse{
+					StatusCode: 200,
+					FinalURL:   "https://ptchdbits.co/bakatest.php",
+					Body:       `<html><body><a href="logout.php">退出</a><p>您获得了 5 点魔力值</p></body></html>`,
+				})
+				return
+			}
+		case 3: // HDSky
+			_ = json.NewEncoder(w).Encode(pluginsdk.SiteFetchResponse{
+				StatusCode: 200,
+				FinalURL:   "https://hdsky.me/index.php",
+				Body:       `<html><body><a href="logout.php">退出</a><span>[已签到]</span></body></html>`,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
+	ctx := context.Background()
+	chdTarget := &targetSite{SiteID: 4, HasHostCookie: true, Name: "彩虹岛", Domain: "ptchdbits.co", URL: "https://ptchdbits.co", DoSign: true, DoLog: true}
+	ok, mode, detail := executeTargetSite(ctx, host, http.DefaultClient, chdTarget, "", Config{UserAgent: "UA"}, nil)
+	if !ok || mode != "签到" || !sawPostWantSkip.Load() || !strings.Contains(detail, "获得5魔力") {
+		t.Fatalf("expected CHDBits via SiteFetch with empty local cookie to succeed, got ok=%v mode=%q detail=%q", ok, mode, detail)
+	}
+
+	hdTarget := &targetSite{SiteID: 3, HasHostCookie: true, Name: "天空", Domain: "hdsky.me", URL: "https://hdsky.me", DoSign: true, DoLog: true}
+	ok2, mode2, detail2 := executeTargetSite(ctx, host, http.DefaultClient, hdTarget, "", Config{UserAgent: "UA"}, nil)
+	if !ok2 || mode2 != "签到" || detail2 != "今日已签到" {
+		t.Fatalf("expected HDSky via SiteFetch with empty local cookie to succeed, got ok=%v mode=%q detail=%q", ok2, mode2, detail2)
+	}
+}
+
+func TestExecuteTargetSite_HostSiteFetchExpiredOrForbiddenFallsBackToLocalCookie(t *testing.T) {
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/attendance.php" {
+			_, _ = w.Write([]byte(`<html><body><a href="logout.php">退出</a><p>这是您的第 10 次签到，已连续签到 5 天，本次签到获得 50 个蝌蚪。</p></body></html>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer directSrv.Close()
+
+	var mode atomic.Int32
+	host := startMockUDSHost(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode.Load() == 0 {
+			// Host cookie expired -> redirects to login.php
+			_ = json.NewEncoder(w).Encode(pluginsdk.SiteFetchResponse{
+				StatusCode: 200,
+				FinalURL:   "https://www.qingwapt.com/login.php",
+				Body:       `<html><body><form action="takelogin.php"><input type="password" name="password"></form></body></html>`,
+			})
+			return
+		}
+		// Host forbids site:fetch
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"missing permission site:fetch"}`))
+	}))
+
+	ctx := context.Background()
+	target := &targetSite{SiteID: 8, HasHostCookie: true, Name: "青蛙", Domain: "qingwapt.com", URL: directSrv.URL, DoSign: true}
+
+	ok, _, detail := executeTargetSite(ctx, host, directSrv.Client(), target, "c_secure_uid=1", Config{UserAgent: "UA"}, nil)
+	if !ok || detail != "第10次，连签5天，+50蝌蚪" {
+		t.Fatalf("expected expired host cookie to fallback to local cookie, got ok=%v detail=%q", ok, detail)
+	}
+
+	mode.Store(1)
+	ok2, _, detail2 := executeTargetSite(ctx, host, directSrv.Client(), target, "c_secure_uid=1", Config{UserAgent: "UA"}, nil)
+	if !ok2 || detail2 != "第10次，连签5天，+50蝌蚪" {
+		t.Fatalf("expected 403 host bridge to fallback to local cookie, got ok=%v detail=%q", ok2, detail2)
 	}
 }

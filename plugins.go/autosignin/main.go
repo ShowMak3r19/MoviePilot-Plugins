@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	pluginVersion  = "1.0.5"
+	pluginVersion  = "1.0.6"
 	kvHistoryKey   = "history"
 	maxHistory     = 200
 	defaultOCRHost = "https://movie-pilot.org"
@@ -323,7 +323,7 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 	return webui.PanelState{
 		PluginID: "AutoSignIn",
 		Title:    "站点自动签到",
-		Subtitle: "自动从本地 CookieCloud 拉取最新 Cookie 执行多站点签到与登录保活",
+		Subtitle: "优先通过宿主受控 SiteFetch 复用 MP 站点 Cookie 执行多站点签到与保活，异常时自动回退 CookieCloud / 手工 Cookie",
 		Version:  pluginVersion,
 		Enabled:  cfg.Enabled,
 		CanRun:   true,
@@ -359,12 +359,15 @@ func (p *Plugin) buildPanelState() webui.PanelState {
 }
 
 type targetSite struct {
-	Order  int
-	Name   string
-	Domain string
-	URL    string
-	DoSign bool
-	DoLog  bool
+	Order         int
+	SiteID        int64
+	HasHostCookie bool
+	HasHostAPIKey bool
+	Name          string
+	Domain        string
+	URL           string
+	DoSign        bool
+	DoLog         bool
 }
 
 func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
@@ -416,12 +419,15 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 				doL := loginSet[dom]
 				if doS || doL {
 					targets[dom] = &targetSite{
-						Order:  nextOrder,
-						Name:   nonEmptyOr(s.Name, dom),
-						Domain: dom,
-						URL:    "https://" + dom,
-						DoSign: doS,
-						DoLog:  doL,
+						Order:         nextOrder,
+						SiteID:        s.ID,
+						HasHostCookie: s.HasCookie,
+						HasHostAPIKey: s.HasAPIKey,
+						Name:          nonEmptyOr(s.Name, dom),
+						Domain:        dom,
+						URL:           "https://" + dom,
+						DoSign:        doS,
+						DoLog:         doL,
 					}
 					nextOrder++
 				}
@@ -478,7 +484,7 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 		if ck == "" && ccPayload != nil {
 			ck = cookiecloud.ExtractDomainCookieString(ccPayload, t.Domain)
 		}
-		ok, mode, detail := executeTargetSite(ctx, cli, t, ck, cfg, retryRe)
+		ok, mode, detail := executeTargetSite(ctx, host, cli, t, ck, cfg, retryRe)
 
 		statusStr := "成功"
 		if ok {
@@ -542,29 +548,205 @@ func (p *Plugin) runSignIn(ctx context.Context) (string, error) {
 	return msg, nil
 }
 
+type siteClient interface {
+	GetText(ctx context.Context, path string) (int, string, string, error)
+	PostFormText(ctx context.Context, path string, form url.Values, referer string) (int, string, string, error)
+	SupportsBinary() bool
+	GetBytes(ctx context.Context, path string, referer string) (int, []byte, error)
+}
+
+type directSiteClient struct {
+	cli     *http.Client
+	baseURL string
+	cookie  string
+	ua      string
+}
+
+func (c *directSiteClient) resolveURL(path string) string {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return c.baseURL
+	}
+	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+		return p
+	}
+	return strings.TrimRight(strings.TrimSpace(c.baseURL), "/") + "/" + strings.TrimLeft(p, "/")
+}
+
+func (c *directSiteClient) GetText(ctx context.Context, path string) (int, string, string, error) {
+	return httpGetText(ctx, c.cli, c.resolveURL(path), c.cookie, c.ua)
+}
+
+func (c *directSiteClient) PostFormText(ctx context.Context, path string, form url.Values, referer string) (int, string, string, error) {
+	ref := strings.TrimSpace(referer)
+	if ref != "" && !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://") {
+		ref = c.resolveURL(ref)
+	}
+	return httpPostFormText(ctx, c.cli, c.resolveURL(path), form, c.cookie, c.ua, ref)
+}
+
+func (c *directSiteClient) SupportsBinary() bool { return true }
+
+func (c *directSiteClient) GetBytes(ctx context.Context, path string, referer string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.resolveURL(path), nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Cookie", c.cookie)
+	req.Header.Set("User-Agent", c.ua)
+	if ref := strings.TrimSpace(referer); ref != "" {
+		if !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://") {
+			ref = c.resolveURL(ref)
+		}
+		req.Header.Set("Referer", ref)
+	}
+	resp, err := c.cli.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return resp.StatusCode, data, err
+}
+
+type hostSiteClient struct {
+	host   *pluginsdk.HostClient
+	siteID int64
+}
+
+func (c *hostSiteClient) GetText(ctx context.Context, path string) (int, string, string, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = "/"
+	}
+	resp, err := c.host.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+		SiteID:         c.siteID,
+		Method:         http.MethodGet,
+		Target:         pluginsdk.SiteFetchTargetWeb,
+		URL:            p,
+		Headers:        map[string]string{"Accept-Language": "zh-CN,zh;q=0.9"},
+		TimeoutSeconds: 25,
+	})
+	if err != nil {
+		return 0, "", "", err
+	}
+	return resp.StatusCode, resp.FinalURL, resp.Body, nil
+}
+
+func (c *hostSiteClient) PostFormText(ctx context.Context, path string, form url.Values, referer string) (int, string, string, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = "/"
+	}
+	headers := map[string]string{
+		"Content-Type":    "application/x-www-form-urlencoded",
+		"Accept-Language": "zh-CN,zh;q=0.9",
+	}
+	if ref := strings.TrimSpace(referer); strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		headers["Referer"] = ref
+	}
+	resp, err := c.host.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+		SiteID:         c.siteID,
+		Method:         http.MethodPost,
+		Target:         pluginsdk.SiteFetchTargetWeb,
+		URL:            p,
+		Headers:        headers,
+		Body:           form.Encode(),
+		TimeoutSeconds: 25,
+	})
+	if err != nil {
+		return 0, "", "", err
+	}
+	return resp.StatusCode, resp.FinalURL, resp.Body, nil
+}
+
+func (c *hostSiteClient) SupportsBinary() bool { return false }
+
+func (c *hostSiteClient) GetBytes(_ context.Context, _ string, _ string) (int, []byte, error) {
+	return 0, nil, fmt.Errorf("宿主机 SiteFetch 不支持原始二进制响应")
+}
+
+func isHostBridgeUnavailable(detail string) bool {
+	return strings.Contains(detail, "宿主拒绝访问") ||
+		strings.Contains(detail, "宿主返回错误") ||
+		strings.Contains(detail, "调用宿主")
+}
+
+func shouldFallbackFromHostFetch(detail string) bool {
+	return isHostBridgeUnavailable(detail) ||
+		strings.Contains(detail, "Cookie 已失效") ||
+		strings.Contains(detail, "需要本地 Cookie 拉取验证码")
+}
+
 // executeTargetSite runs sign-in or simulated login for one site with optional single retry.
+// Prefers MP host SiteFetch (reusing host DB Cookie/UA/Proxy) and falls back to custom/CookieCloud cookies when needed.
 // A failed sign-in is NEVER masked as success by a simulated login fallback.
-func executeTargetSite(ctx context.Context, cli *http.Client, t *targetSite, ck string, cfg Config, retryRe *regexp.Regexp) (bool, string, string) {
+func executeTargetSite(ctx context.Context, host *pluginsdk.HostClient, cli *http.Client, t *targetSite, ck string, cfg Config, retryRe *regexp.Regexp) (bool, string, string) {
 	runOnce := func() (bool, string, string) {
-		if strings.Contains(t.Domain, "m-team") && cfg.MTeamAPIKey != "" {
+		if strings.Contains(t.Domain, "m-team") && (cfg.MTeamAPIKey != "" || (host != nil && t.SiteID > 0 && t.HasHostAPIKey)) {
+			if host != nil && t.SiteID > 0 && t.HasHostAPIKey {
+				if ok, detail := signMTeamViaHost(ctx, host, t.SiteID); ok {
+					return true, "M-Team保活", detail
+				} else if cfg.MTeamAPIKey == "" {
+					return false, "M-Team保活", detail
+				}
+			}
 			ok, detail := signMTeam(ctx, cli, cfg.MTeamAPIKey, cfg.UserAgent)
 			return ok, "M-Team保活", detail
 		}
-		if ck == "" {
-			return false, map[bool]string{true: "签到", false: "模拟登录"}[t.DoSign], "未找到该站点 Cookie（请检查 CookieCloud 同步或手工配置）"
+
+		mode := map[bool]string{true: "签到", false: "模拟登录"}[t.DoSign]
+		useHost := host != nil && t.SiteID > 0 && t.HasHostCookie
+		hasLocalCK := strings.TrimSpace(ck) != ""
+		if !useHost && !hasLocalCK {
+			return false, mode, "未找到该站点 Cookie（宿主未配置且 CookieCloud/手工配置均未命中）"
 		}
-		if t.DoSign {
-			ok, detail := signSiteWithOptions(ctx, cli, t.Domain, t.URL, ck, cfg.UserAgent, cfg.OCRHost)
-			if !ok && t.DoLog && !strings.Contains(detail, "Cookie 已失效") {
-				// 仍执行模拟登录保活，但绝不把签到失败伪装成签到成功
-				if ok2, _ := visitSite(ctx, cli, t.URL, ck, cfg.UserAgent); ok2 {
+
+		runWith := func(sc siteClient, visitPath string) (bool, string) {
+			if t.DoSign {
+				return signSiteWithClient(ctx, sc, t.Domain, cfg.OCRHost)
+			}
+			return visitSiteWithClient(ctx, sc, visitPath)
+		}
+
+		var primaryClient siteClient
+		var primaryVisitPath string
+		if useHost {
+			hc := &hostSiteClient{host: host, siteID: t.SiteID}
+			primaryClient = hc
+			primaryVisitPath = "/"
+			ok, detail := runWith(hc, "/")
+			if ok {
+				return true, mode, detail
+			}
+			if hasLocalCK && shouldFallbackFromHostFetch(detail) {
+				dc := &directSiteClient{cli: cli, baseURL: t.URL, cookie: ck, ua: cfg.UserAgent}
+				ok2, detail2 := runWith(dc, "")
+				if ok2 {
+					return true, mode, detail2
+				}
+				if isHostBridgeUnavailable(detail) || strings.Contains(detail, "需要本地 Cookie 拉取验证码") {
+					detail = detail2
+					primaryClient = dc
+					primaryVisitPath = ""
+				}
+			}
+			if t.DoSign && t.DoLog && !strings.Contains(detail, "Cookie 已失效") && !isHostBridgeUnavailable(detail) {
+				if okKeep, _ := visitSiteWithClient(ctx, primaryClient, primaryVisitPath); okKeep {
 					detail += "（已保活，但签到未完成）"
 				}
 			}
-			return ok, "签到", detail
+			return false, mode, detail
 		}
-		ok, detail := visitSite(ctx, cli, t.URL, ck, cfg.UserAgent)
-		return ok, "模拟登录", detail
+
+		dc := &directSiteClient{cli: cli, baseURL: t.URL, cookie: ck, ua: cfg.UserAgent}
+		ok, detail := runWith(dc, "")
+		if !ok && t.DoSign && t.DoLog && !strings.Contains(detail, "Cookie 已失效") {
+			if okKeep, _ := visitSiteWithClient(ctx, dc, ""); okKeep {
+				detail += "（已保活，但签到未完成）"
+			}
+		}
+		return ok, mode, detail
 	}
 
 	ok, mode, detail := runOnce()
@@ -580,7 +762,11 @@ func executeTargetSite(ctx context.Context, cli *http.Client, t *targetSite, ck 
 }
 
 func shouldRetryFailure(detail string, retryRe *regexp.Regexp) bool {
-	if detail == "" || strings.Contains(detail, "Cookie 已失效") || strings.Contains(detail, "未找到该站点 Cookie") {
+	if detail == "" ||
+		strings.Contains(detail, "Cookie 已失效") ||
+		strings.Contains(detail, "未找到该站点 Cookie") ||
+		strings.Contains(detail, "宿主拒绝访问") ||
+		strings.Contains(detail, "需要本地 Cookie 拉取验证码") {
 		return false
 	}
 	if retryRe != nil && retryRe.MatchString(detail) {
@@ -739,6 +925,23 @@ func extractCHDBitsReward(plain string) string {
 	return ""
 }
 
+func signMTeamViaHost(ctx context.Context, host *pluginsdk.HostClient, siteID int64) (bool, string) {
+	resp, err := host.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+		SiteID:         siteID,
+		Method:         http.MethodPost,
+		Target:         pluginsdk.SiteFetchTargetAPI,
+		URL:            "/api/member/updateLastBrowse",
+		TimeoutSeconds: 25,
+	})
+	if err != nil {
+		return false, err.Error()
+	}
+	if resp.StatusCode == 200 && strings.Contains(resp.Body, `"0"`) {
+		return true, "M-Team API 活跃度更新成功"
+	}
+	return false, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, trimText(resp.Body, 120))
+}
+
 func signMTeam(ctx context.Context, cli *http.Client, apiKey, ua string) (bool, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.m-team.cc/api/member/updateLastBrowse", nil)
 	if err != nil {
@@ -763,22 +966,30 @@ func signSite(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua str
 }
 
 func signSiteWithOptions(ctx context.Context, cli *http.Client, domain, baseURL, ck, ua, ocrHost string) (bool, string) {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-
-	if strings.Contains(domain, "pterclub") {
-		return signPterClub(ctx, cli, baseURL, ck, ua)
+	sc := &directSiteClient{
+		cli:     cli,
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		cookie:  ck,
+		ua:      ua,
 	}
-	if strings.Contains(domain, "chdbits") {
-		return signCHDBits(ctx, cli, baseURL, ck, ua)
-	}
-	if strings.Contains(domain, "hdsky") {
-		return signHDSky(ctx, cli, baseURL, ck, ua, ocrHost)
-	}
-	return signGenericNexusPHP(ctx, cli, baseURL, ck, ua)
+	return signSiteWithClient(ctx, sc, domain, ocrHost)
 }
 
-func signPterClub(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
-	code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance-ajax.php", ck, ua)
+func signSiteWithClient(ctx context.Context, sc siteClient, domain, ocrHost string) (bool, string) {
+	if strings.Contains(domain, "pterclub") {
+		return signPterClubWithClient(ctx, sc)
+	}
+	if strings.Contains(domain, "chdbits") {
+		return signCHDBitsWithClient(ctx, sc)
+	}
+	if strings.Contains(domain, "hdsky") {
+		return signHDSkyWithClient(ctx, sc, ocrHost)
+	}
+	return signGenericNexusPHPWithClient(ctx, sc)
+}
+
+func signPterClubWithClient(ctx context.Context, sc siteClient) (bool, string) {
+	code, finalURL, txt, err := sc.GetText(ctx, "/attendance-ajax.php")
 	if err != nil {
 		return false, err.Error()
 	}
@@ -817,9 +1028,8 @@ func signPterClub(ctx context.Context, cli *http.Client, baseURL, ck, ua string)
 	return false, "猫站签到接口返回数据异常"
 }
 
-func signCHDBits(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
-	bakaURL := baseURL + "/bakatest.php"
-	code, finalURL, body, err := httpGetText(ctx, cli, bakaURL, ck, ua)
+func signCHDBitsWithClient(ctx context.Context, sc siteClient) (bool, string) {
+	code, finalURL, body, err := sc.GetText(ctx, "/bakatest.php")
 	if err != nil {
 		return false, err.Error()
 	}
@@ -847,7 +1057,11 @@ func signCHDBits(ctx context.Context, cli *http.Client, baseURL, ck, ua string) 
 	form.Set("usercomment", "此刻心情:无")
 	form.Set("wantskip", wantSkipVal)
 
-	postCode, postFinalURL, postBody, err := httpPostFormText(ctx, cli, bakaURL, form, ck, ua, bakaURL)
+	referer := finalURL
+	if referer == "" {
+		referer = "/bakatest.php"
+	}
+	postCode, postFinalURL, postBody, err := sc.PostFormText(ctx, "/bakatest.php", form, referer)
 	if err != nil {
 		return false, "彩虹岛提交签到失败：" + err.Error()
 	}
@@ -868,7 +1082,7 @@ func signCHDBits(ctx context.Context, cli *http.Client, baseURL, ck, ua string) 
 	}
 
 	// 提交后回读 /bakatest.php 二次确认完成状态，避免说明文案里的魔力值数字造成假阳性
-	vCode, vFinalURL, vBody, vErr := httpGetText(ctx, cli, bakaURL, ck, ua)
+	vCode, vFinalURL, vBody, vErr := sc.GetText(ctx, "/bakatest.php")
 	if vErr != nil {
 		return false, "彩虹岛签到回读确认失败：" + vErr.Error()
 	}
@@ -884,9 +1098,8 @@ func signCHDBits(ctx context.Context, cli *http.Client, baseURL, ck, ua string) 
 	return false, "彩虹岛签到失败：提交后回读未确认已签到"
 }
 
-func signHDSky(ctx context.Context, cli *http.Client, baseURL, ck, ua, ocrHost string) (bool, string) {
-	indexURL := baseURL + "/index.php"
-	code, finalURL, txt, err := httpGetText(ctx, cli, indexURL, ck, ua)
+func signHDSkyWithClient(ctx context.Context, sc siteClient, ocrHost string) (bool, string) {
+	code, finalURL, txt, err := sc.GetText(ctx, "/index.php")
 	if err != nil {
 		return false, err.Error()
 	}
@@ -902,18 +1115,27 @@ func signHDSky(ctx context.Context, cli *http.Client, baseURL, ck, ua, ocrHost s
 		return true, "今日已签到"
 	}
 
+	if !sc.SupportsBinary() {
+		return false, "天空尚未签到（宿主机代发不支持二进制验证码图，需要本地 Cookie 拉取验证码，或由 hdsky-dice 签到）"
+	}
+
 	ocrHost = strings.TrimRight(strings.TrimSpace(ocrHost), "/")
 	if ocrHost == "" {
 		return false, "天空签到失败：未配置验证码 OCR 服务"
 	}
 
+	ocrCli := &http.Client{Timeout: 25 * time.Second}
+	if dc, ok := sc.(*directSiteClient); ok && dc.cli != nil {
+		ocrCli = dc.cli
+	}
+
 	// 最多尝试 2 轮验证码获取与提交
 	for attempt := 0; attempt < 2; attempt++ {
-		imgHash, err := fetchHDSkyCaptchaHash(ctx, cli, baseURL, ck, ua)
+		imgHash, err := fetchHDSkyCaptchaHash(ctx, sc)
 		if err != nil || imgHash == "" {
 			continue
 		}
-		captchaText, err := recognizeHDSkyCaptcha(ctx, cli, baseURL, imgHash, ck, ua, ocrHost)
+		captchaText, err := recognizeHDSkyCaptcha(ctx, sc, ocrCli, imgHash, ocrHost)
 		if err != nil || len(captchaText) != 6 {
 			continue
 		}
@@ -922,7 +1144,7 @@ func signHDSky(ctx context.Context, cli *http.Client, baseURL, ck, ua, ocrHost s
 			"imagehash":   {imgHash},
 			"imagestring": {captchaText},
 		}
-		pCode, _, pBody, err := httpPostFormText(ctx, cli, baseURL+"/showup.php", form, ck, ua, indexURL)
+		pCode, _, pBody, err := sc.PostFormText(ctx, "/showup.php", form, "/index.php")
 		if err != nil || pCode != 200 {
 			continue
 		}
@@ -946,10 +1168,10 @@ func signHDSky(ctx context.Context, cli *http.Client, baseURL, ck, ua, ocrHost s
 	return false, "天空签到失败：验证码获取或 OCR 识别未通过"
 }
 
-func fetchHDSkyCaptchaHash(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (string, error) {
+func fetchHDSkyCaptchaHash(ctx context.Context, sc siteClient) (string, error) {
 	form := url.Values{"action": {"new"}}
 	for i := 0; i < 3; i++ {
-		code, _, body, err := httpPostFormText(ctx, cli, baseURL+"/image_code_ajax.php", form, ck, ua, baseURL+"/index.php")
+		code, _, body, err := sc.PostFormText(ctx, "/image_code_ajax.php", form, "/index.php")
 		if err == nil && code == 200 {
 			var res struct {
 				Success bool   `json:"success"`
@@ -968,24 +1190,12 @@ func fetchHDSkyCaptchaHash(ctx context.Context, cli *http.Client, baseURL, ck, u
 	return "", fmt.Errorf("获取验证码 hash 失败")
 }
 
-func recognizeHDSkyCaptcha(ctx context.Context, cli *http.Client, baseURL, imgHash, ck, ua, ocrHost string) (string, error) {
-	imgURL := fmt.Sprintf("%s/image.php?action=regimage&imagehash=%s", baseURL, url.QueryEscape(imgHash))
+func recognizeHDSkyCaptcha(ctx context.Context, sc siteClient, ocrCli *http.Client, imgHash, ocrHost string) (string, error) {
+	imgPath := fmt.Sprintf("/image.php?action=regimage&imagehash=%s", url.QueryEscape(imgHash))
 	ocrURL := ocrHost + "/captcha/base64"
 	for i := 0; i < 3; i++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
-		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Cookie", ck)
-		req.Header.Set("User-Agent", ua)
-		req.Header.Set("Referer", baseURL+"/index.php")
-		resp, err := cli.Do(req)
-		if err != nil {
-			continue
-		}
-		imgBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		resp.Body.Close()
-		if rErr != nil || resp.StatusCode != 200 || len(imgBytes) == 0 {
+		code, imgBytes, err := sc.GetBytes(ctx, imgPath, "/index.php")
+		if err != nil || code != 200 || len(imgBytes) == 0 {
 			continue
 		}
 
@@ -997,7 +1207,7 @@ func recognizeHDSkyCaptcha(ctx context.Context, cli *http.Client, baseURL, imgHa
 			return "", err
 		}
 		oReq.Header.Set("Content-Type", "application/json")
-		oResp, err := cli.Do(oReq)
+		oResp, err := ocrCli.Do(oReq)
 		if err != nil {
 			continue
 		}
@@ -1008,9 +1218,9 @@ func recognizeHDSkyCaptcha(ctx context.Context, cli *http.Client, baseURL, imgHa
 				Result string `json:"result"`
 			}
 			if json.Unmarshal(oBody, &out) == nil {
-				code := strings.TrimSpace(out.Result)
-				if len(code) == 6 {
-					return code, nil
+				resCode := strings.TrimSpace(out.Result)
+				if len(resCode) == 6 {
+					return resCode, nil
 				}
 			}
 		}
@@ -1019,7 +1229,17 @@ func recognizeHDSkyCaptcha(ctx context.Context, cli *http.Client, baseURL, imgHa
 }
 
 func signGenericNexusPHP(ctx context.Context, cli *http.Client, baseURL, ck, ua string) (bool, string) {
-	code, finalURL, txt, err := httpGetText(ctx, cli, baseURL+"/attendance.php", ck, ua)
+	sc := &directSiteClient{
+		cli:     cli,
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		cookie:  ck,
+		ua:      ua,
+	}
+	return signGenericNexusPHPWithClient(ctx, sc)
+}
+
+func signGenericNexusPHPWithClient(ctx context.Context, sc siteClient) (bool, string) {
+	code, finalURL, txt, err := sc.GetText(ctx, "/attendance.php")
 	if err != nil {
 		return false, err.Error()
 	}
@@ -1049,7 +1269,12 @@ func signGenericNexusPHP(ctx context.Context, cli *http.Client, baseURL, ck, ua 
 }
 
 func visitSite(ctx context.Context, cli *http.Client, targetURL, ck, ua string) (bool, string) {
-	code, finalURL, txt, err := httpGetText(ctx, cli, targetURL, ck, ua)
+	sc := &directSiteClient{cli: cli, baseURL: targetURL, cookie: ck, ua: ua}
+	return visitSiteWithClient(ctx, sc, "")
+}
+
+func visitSiteWithClient(ctx context.Context, sc siteClient, path string) (bool, string) {
+	code, finalURL, txt, err := sc.GetText(ctx, path)
 	if err != nil {
 		return false, err.Error()
 	}
